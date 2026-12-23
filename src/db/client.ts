@@ -1,0 +1,83 @@
+import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-bun"
+import { Effect, Layer } from "effect"
+import { SqlClient } from "effect/sql"
+import * as Fs from "node:fs"
+import * as Path from "node:path"
+import { AppConfig } from "../config.ts"
+
+const migrations = SqliteMigrator.fromRecord({
+  "0001_initial_schema": Effect.gen(function*() {
+    const sql = yield* SqlClient.SqlClient
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bindings (
+        chat_key TEXT PRIMARY KEY,
+        chat_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        workspace_dir TEXT NOT NULL,
+        session_id TEXT,
+        session_file TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
+        generation INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL
+      )
+    `
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS seen_messages (
+        msg_id TEXT PRIMARY KEY,
+        seen_at INTEGER NOT NULL
+      )
+    `
+
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_seen_messages_seen_at
+      ON seen_messages (seen_at)
+    `
+
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_key TEXT NOT NULL,
+        chat_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        reply_to_msg_id TEXT,
+        content TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        sent_at INTEGER
+      )
+    `
+
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_outbox_status_id
+      ON outbox (status, id)
+    `
+  })
+})
+
+export const makeSqliteLayer = (filename: string) => {
+  const clientLayer = Layer.unwrap(
+    Effect.gen(function*() {
+      if (filename !== ":memory:") {
+        yield* Effect.sync(() => {
+          Fs.mkdirSync(Path.dirname(filename), { recursive: true })
+        })
+      }
+      return SqliteClient.layer({ filename })
+    })
+  )
+
+  const migratorLayer = SqliteMigrator.layer({ loader: migrations })
+
+  return migratorLayer.pipe(Layer.provideMerge(clientLayer))
+}
+
+export const DatabaseLive = Layer.unwrap(
+  Effect.gen(function*() {
+    const config = yield* AppConfig
+    return makeSqliteLayer(config.storage.dbPath)
+  })
+)

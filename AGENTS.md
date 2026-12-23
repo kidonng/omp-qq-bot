@@ -1,0 +1,62 @@
+# AGENTS.md
+
+Bridge service connecting [OMP](https://omp.sh) (`omp --mode rpc`) to the official [QQ Bot API v2](https://bot.q.qq.com/wiki/develop/api-v2/) over WebSocket and REST.
+
+## Stack and Conventions
+
+- **Runtime & Language**: Bun + TypeScript (`strict: true`, `noUncheckedIndexedAccess: true`, `verbatimModuleSyntax: true`).
+- **Effect v4**: Uses `effect@^4.2.2`, `@effect/platform-bun@^4.2.2`, and `@effect/sql-sqlite-bun@^4.2.2`.
+  - Treat `node_modules/effect/AGENTS.md` and `node_modules/effect/ai-docs/` as the authoritative API reference rather than Effect v3 patterns.
+  - Define services with `Context.Service` + static `Layer`; use `Effect.gen` / `Effect.fn("name")` (pass combinators as extra arguments to `Effect.fn`, not `.pipe`).
+  - Use `Schema` (`Schema.Class`, `Schema.TaggedError`, `Schema.decodeUnknownEffect`) for boundary validation and domain models.
+  - Use `Predicate` (`Predicate.isObject`, `Predicate.isString`, etc.) instead of hand-written type guards.
+  - Use `DateTime` instead of `Date` / `Date.now`.
+  - Use `Effect.result` / `Result` (not `Effect.either`) and `Effect.timeoutOrElse({ duration, orElse })`.
+- **Commits**: Use Linux Kernel commit message style (`scope: Short imperative summary` + `### Problem` / `### Solution` / `### References`). Avoid Conventional Commits.
+
+## Directory Layout
+
+- `src/config.ts`: Environment-driven configuration (`AppConfig` via Effect `Config`; Bun auto-loads `.env`).
+- `src/db/client.ts`, `src/db/store.ts`: SQLite client (`@effect/sql-sqlite-bun`), migrations, and `BridgeStore` (`bindings`, `seen_messages`, `outbox`).
+- `src/qq/`:
+  - `schema.ts`: QQ Gateway / REST schemas, error code classification, `InboundMessage`.
+  - `auth.ts`: `QQAuth` single-flight `AccessToken` manager (refreshes 60s before expiry).
+  - `rest.ts`: `QQRest` client (`/gateway`, C2C/Group message send, C2C `input_notify`).
+  - `gateway.ts`: `QQGateway` WebSocket lifecycle (Intent `1 << 25`, Op 10/2/6/1/11/7/9, heartbeat ACK watchdog, reconnect backoff).
+- `src/omp/`:
+  - `protocol.ts`: OMP RPC v2 frame schemas and assistant message extractor.
+  - `frame-decoder.ts`: Strict JSONL + protocol v2 `rpc_chunk` reassembler.
+  - `client.ts`: `spawnOmpClient` (`ChildProcessSpawner` + `Effect.acquireRelease`, env denylist filtering, `ready` → `negotiate_protocol(2)` handshake, request ID correlation, graceful stdin EOF shutdown).
+- `src/bridge/`:
+  - `commands.ts`: Bridge slash command parser (`/new`, `/resume`, `/close`, `/stop`, `/followup`, `/status`, `/model`, `/thinking`, `/compact`, `/help`); unrecognized slash inputs pass through to OMP.
+  - `chunker.ts`: Markdown fence-safe message splitter (≤ 4000 chars per QQ message).
+  - `delivery.ts`: Outbox-backed `DeliveryService` with monotonic `msg_seq`, passive-to-proactive fallback, and Markdown-to-plain-text fallback.
+  - `worker.ts`: `WorkerManager` per-chat serialized actors, unbound auto-session creation, live `steer` while running, bounded followup queue, `maxWorkers` eviction, and idle runtime reaping.
+  - `router.ts`: `BridgeRouter` ACL enforcement (`QQ_ALLOWED_USERS`, `QQ_ALLOWED_GROUPS`, optional `QQ_ALLOWED_GROUP_MEMBERS`) and persistent `msg_id` deduplication.
+- `src/main.ts`: Layer wiring and `BunRuntime.runMain` entrypoint.
+- `test/`: Unit tests and real OMP RPC integration tests.
+- `dev/`: Local SnowLuma container setup for end-to-end testing with a real QQ account (see `dev/AGENTS.md`). Not part of the bridge runtime architecture.
+
+## Core Invariants
+
+1. **Auth before side effects**: Always check ACL and deduplicate `msg_id` before dispatching to any worker or spawning OMP.
+2. **Never leak bot secrets into OMP**: `spawnOmpClient` uses `extendEnv: false` and strips every key in `OMP_ENV_DENY` (default `QQ_APP_ID,QQ_CLIENT_SECRET`).
+3. **Persist session identity, never PID**: SQLite `bindings` tracks `workspace_dir`, `session_id`, `session_file`, and `generation`. Idle OMP processes are released and transparently reattached via `open_session`.
+4. **Decouple RPC reading from QQ delivery**: OMP stdout is drained continuously; outbound replies are persisted to SQLite `outbox` and sent independently by `DeliveryService`.
+5. **QQ Bot API v2 constraints**:
+   - Sent messages cannot be edited.
+   - Passive replies (carrying `msg_id`) expire after 60 minutes and are capped per `msg_id` (C2C: 4, Group: 5, Group where bot admin is group owner/admin: 50). Always use distinct `msg_seq` per `msg_id`.
+   - Never commit `.env`, `data/`, `workspaces/`, or credentials.
+
+## Development & Verification
+
+```bash
+bun run typecheck   # TypeScript type check (tsc --noEmit)
+bun test            # Unit + real OMP RPC integration tests
+bun run start       # Start bridge using .env
+bun run dev         # Start bridge with file watch
+```
+
+- Local development uses the dedicated OMP profile `OMP_PROFILE=omp-qq-bot`.
+- Note for tests: `bun test` sets `NODE_ENV=test`, which changes OMP's default model/profile loading. Real `omp` subprocess tests must include `"NODE_ENV"` in `envDeny`.
+- For end-to-end QQ verification against the bot, consult `dev/AGENTS.md` to send/read messages via SnowLuma's OneBot HTTP API (`127.0.0.1:3000`).
