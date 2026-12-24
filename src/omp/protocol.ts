@@ -131,6 +131,30 @@ export const HostToolCancelFrameSchema = Schema.Struct({
 });
 export type HostToolCancelFrame = (typeof HostToolCancelFrameSchema)["Type"];
 
+export const ExtensionUIOptionDetailSchema = Schema.Struct({
+  description: Schema.optional(Schema.String),
+});
+
+export const ExtensionUIRequestFrameSchema = Schema.Struct({
+  type: Schema.Literal("extension_ui_request"),
+  id: Schema.optional(Schema.String),
+  method: Schema.String,
+  title: Schema.optional(Schema.String),
+  message: Schema.optional(Schema.String),
+  options: Schema.optional(Schema.Array(Schema.String)),
+  optionDetails: Schema.optional(Schema.Array(ExtensionUIOptionDetailSchema)),
+  placeholder: Schema.optional(Schema.String),
+  prefill: Schema.optional(Schema.String),
+  secret: Schema.optional(Schema.Boolean),
+  html: Schema.optional(Schema.String),
+  targetId: Schema.optional(Schema.String),
+  timeout: Schema.optional(Schema.Number),
+  approval: Schema.optional(Schema.Boolean),
+  planFilePath: Schema.optional(Schema.String),
+});
+export type ExtensionUIRequestFrame =
+  (typeof ExtensionUIRequestFrameSchema)["Type"];
+
 export type OmpEventFrame =
   | {
       readonly type: "_process_exit";

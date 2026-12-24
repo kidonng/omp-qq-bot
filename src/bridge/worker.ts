@@ -29,6 +29,8 @@ import {
 } from "../media/inbound.ts";
 import { type OmpClientHandle, spawnOmpClient } from "../omp/client.ts";
 import {
+  type ExtensionUIRequestFrame,
+  ExtensionUIRequestFrameSchema,
   extractAssistantMessage,
   HostToolCallFrameSchema,
   HostToolCancelFrameSchema,
@@ -37,9 +39,11 @@ import {
   OmpRpcError,
   PromptResultFrameSchema,
 } from "../omp/protocol.ts";
+import type { QQInteractionEvent } from "../qq/keyboard.ts";
 import {
   type InboundAttachment,
   type InboundMessage,
+  makeChatKey,
   QQ_UPLOAD_HARD_LIMIT_BYTES,
   type QuotedContext,
   type RecentContextMessage,
@@ -51,6 +55,15 @@ import {
 } from "../qq/upload.ts";
 import { HELP_TEXT, parseUserInput } from "./commands.ts";
 import { DeliveryService } from "./delivery.ts";
+import {
+  createConfirmDialog,
+  createFormDialog,
+  createSelectDialog,
+  createTextDialog,
+  type DialogInputOutcome,
+  type DialogSession,
+  parseAskFormHtml,
+} from "./interactive.ts";
 
 const MAX_ACCUMULATED_TEXT_CHARS = 256 * 1024;
 const decodePromptResult = Schema.decodeUnknownEffect(PromptResultFrameSchema);
@@ -58,6 +71,18 @@ const decodeHostToolCall = Schema.decodeUnknownEffect(HostToolCallFrameSchema);
 const decodeHostToolCancel = Schema.decodeUnknownEffect(
   HostToolCancelFrameSchema,
 );
+const decodeExtensionUIRequest = Schema.decodeUnknownEffect(
+  ExtensionUIRequestFrameSchema,
+);
+
+const PRESENTATION_UI_METHODS: ReadonlySet<string> = new Set([
+  "notify",
+  "setStatus",
+  "setWidget",
+  "setTitle",
+  "set_editor_text",
+  "open_url",
+]);
 
 const QQ_SEND_MEDIA_TOOL_NAME = "qq_send_media";
 
@@ -177,9 +202,15 @@ interface QueuedTurn {
 
 interface ActiveTurn {
   readonly requestId: string;
-  readonly replyToMsgId: string;
+  readonly ownerSenderId: string;
+  replyToMsgId: string;
   readonly fiber: Fiber.Fiber<void, never>;
   aborted: boolean;
+}
+
+interface ActiveDialog {
+  readonly session: DialogSession;
+  replyToMsgId: string;
 }
 
 interface AttachedRuntime {
@@ -196,11 +227,18 @@ interface ChatState {
   binding: Binding | null;
   runtime: AttachedRuntime | null;
   activeTurn: ActiveTurn | null;
+  activeDialog: ActiveDialog | null;
   readonly pendingQueue: Array<QueuedTurn>;
 }
 
 type ActorMessage =
   | { readonly _tag: "Inbound"; readonly msg: InboundMessage }
+  | { readonly _tag: "Interaction"; readonly event: QQInteractionEvent }
+  | {
+      readonly _tag: "ExtensionUIRequest";
+      readonly turnRequestId: string;
+      readonly frame: ExtensionUIRequestFrame;
+    }
   | { readonly _tag: "TurnDone"; readonly requestId: string }
   | { readonly _tag: "EvictIfIdle" };
 
@@ -292,6 +330,7 @@ export class WorkerManager extends Context.Service<
   WorkerManager,
   {
     dispatch(msg: InboundMessage): Effect.Effect<void>;
+    dispatchInteraction(event: QQInteractionEvent): Effect.Effect<void>;
     readonly activeRuntimeCount: Effect.Effect<number>;
   }
 >()("omp-qq-bot/bridge/WorkerManager") {
@@ -425,6 +464,8 @@ export class WorkerManager extends Context.Service<
         const scope = yield* Scope.make();
         const clientResult = yield* spawnOmpClient({
           binary: config.omp.binary,
+          rpcMode: config.omp.rpcMode,
+          noUi: config.omp.noUi,
           profile: config.omp.profile,
           extraArgs: config.omp.extraArgs,
           envDeny: config.omp.envDeny,
@@ -869,6 +910,9 @@ export class WorkerManager extends Context.Service<
         const ack = ackRes.success;
         const requestId = ack.requestId;
 
+        const currentReplyMsgId = (): string =>
+          state.activeTurn?.replyToMsgId ?? replyToMsgId;
+
         const turnBody = Effect.gen(function* () {
           const interimLimit =
             state.chatType === "c2c"
@@ -904,11 +948,25 @@ export class WorkerManager extends Context.Service<
               return Effect.void;
             }
             interimSentCount += 1;
-            return reply(state, replyToMsgId, text);
+            return reply(state, currentReplyMsgId(), text);
           };
 
           const handleEvent = (frame: OmpEventFrame): Effect.Effect<void> =>
             Effect.gen(function* () {
+              if (frame.type === "extension_ui_request") {
+                const uiOpt = yield* decodeExtensionUIRequest(frame).pipe(
+                  Effect.option,
+                );
+                if (uiOpt._tag === "Some") {
+                  yield* Queue.offer(actorQueue, {
+                    _tag: "ExtensionUIRequest",
+                    turnRequestId: requestId,
+                    frame: uiOpt.value,
+                  });
+                }
+                return;
+              }
+
               if (frame.type === "host_tool_call") {
                 const callOpt = yield* decodeHostToolCall(frame).pipe(
                   Effect.option,
@@ -924,7 +982,7 @@ export class WorkerManager extends Context.Service<
                         ? yield* handleSendMediaHostTool(
                             state,
                             runtime,
-                            replyToMsgId,
+                            currentReplyMsgId(),
                             call.arguments,
                           )
                         : {
@@ -1085,24 +1143,29 @@ export class WorkerManager extends Context.Service<
           }
 
           const bodyText = pendingFinalText ?? commandOutputs.join("\n\n");
+          const finalReplyMsgId = currentReplyMsgId();
 
           if (finalStatus === "aborted" || state.activeTurn?.aborted) {
             const msg =
               bodyText.length > 0
                 ? `${bodyText}\n\n---\n⏹️ 任务已中止。`
                 : "⏹️ 任务已中止。";
-            yield* reply(state, replyToMsgId, msg);
+            yield* reply(state, finalReplyMsgId, msg);
           } else if (finalStatus === "error" || lastStopReason === "error") {
             const detail = resultErrorMsg ?? lastErrorMessage ?? "未知错误";
             const msg =
               bodyText.length > 0
                 ? `${bodyText}\n\n---\n❌ 执行出错：${detail}`
                 : `❌ 执行出错：${detail}`;
-            yield* reply(state, replyToMsgId, msg);
+            yield* reply(state, finalReplyMsgId, msg);
           } else if (bodyText.length > 0) {
-            yield* reply(state, replyToMsgId, bodyText);
+            yield* reply(state, finalReplyMsgId, bodyText);
           } else if (interimSentCount === 0) {
-            yield* reply(state, replyToMsgId, "✅ 任务已完成（无文本输出）。");
+            yield* reply(
+              state,
+              finalReplyMsgId,
+              "✅ 任务已完成（无文本输出）。",
+            );
           }
         }).pipe(
           Effect.catchCause((cause) =>
@@ -1112,7 +1175,7 @@ export class WorkerManager extends Context.Service<
               );
               yield* reply(
                 state,
-                replyToMsgId,
+                currentReplyMsgId(),
                 "❌ 执行过程中发生内部错误，请查看服务端日志。",
               );
             }),
@@ -1130,11 +1193,247 @@ export class WorkerManager extends Context.Service<
         const fiber = yield* Effect.forkDetach(turnBody);
         state.activeTurn = {
           requestId,
+          ownerSenderId: turn.msg.senderId,
           replyToMsgId,
           fiber,
           aborted: false,
         };
       });
+
+      const cancelActiveDialog = Effect.fn("WorkerManager.cancelActiveDialog")(
+        function* (state: ChatState, sendCancelToOmp: boolean) {
+          const dlg = state.activeDialog;
+          if (dlg === null) {
+            return;
+          }
+          state.activeDialog = null;
+          if (sendCancelToOmp && state.runtime !== null) {
+            yield* state.runtime.client
+              .sendExtensionUIResponse({
+                id: dlg.session.requestId,
+                cancelled: true,
+              })
+              .pipe(Effect.ignore);
+          }
+        },
+      );
+
+      const applyDialogOutcome = Effect.fn("WorkerManager.applyDialogOutcome")(
+        function* (
+          state: ChatState,
+          outcome: DialogInputOutcome,
+          replyToMsgId: string,
+        ) {
+          if (outcome._tag === "Prompt") {
+            yield* delivery.sendInteractivePrompt({
+              chatType: state.chatType,
+              targetId: state.targetId,
+              replyToMsgId,
+              content: outcome.view.content,
+              keyboard: outcome.view.keyboard,
+            });
+            return;
+          }
+
+          state.activeDialog = null;
+          if (state.runtime !== null) {
+            const sendRes = yield* state.runtime.client
+              .sendExtensionUIResponse(outcome.response)
+              .pipe(Effect.result);
+            if (Result.isFailure(sendRes)) {
+              yield* Effect.logWarning(
+                `Failed to send extension_ui_response for ${state.chatKey}: ${sendRes.failure.message}`,
+              );
+            }
+          }
+          if (outcome.summary.length > 0) {
+            yield* reply(state, replyToMsgId, outcome.summary);
+          }
+        },
+      );
+
+      const handleExtensionUIRequest = Effect.fn(
+        "WorkerManager.handleExtensionUIRequest",
+      )(function* (
+        state: ChatState,
+        turnRequestId: string,
+        frame: ExtensionUIRequestFrame,
+      ) {
+        if (PRESENTATION_UI_METHODS.has(frame.method)) {
+          yield* Effect.logDebug(
+            `Ignoring presentation extension_ui_request (method=${frame.method}) for ${state.chatKey}`,
+          );
+          return;
+        }
+
+        if (frame.method === "cancel") {
+          const dlg = state.activeDialog;
+          if (
+            dlg !== null &&
+            (frame.targetId === undefined ||
+              frame.targetId === dlg.session.requestId)
+          ) {
+            state.activeDialog = null;
+            yield* reply(
+              state,
+              dlg.replyToMsgId,
+              "⏱️ 交互请求已超时或被取消。",
+            );
+          }
+          return;
+        }
+
+        const uiRequestId = (frame.id ?? "").trim();
+        if (uiRequestId.length === 0) {
+          return;
+        }
+
+        const sendCancelled = (reason?: string, replyToMsgId?: string) =>
+          Effect.gen(function* () {
+            if (state.runtime !== null) {
+              yield* state.runtime.client
+                .sendExtensionUIResponse({
+                  id: uiRequestId,
+                  cancelled: true,
+                })
+                .pipe(Effect.ignore);
+            }
+            if (reason && replyToMsgId) {
+              yield* reply(state, replyToMsgId, reason);
+            }
+          });
+
+        if (
+          state.activeTurn === null ||
+          state.activeTurn.requestId !== turnRequestId ||
+          state.runtime === null
+        ) {
+          yield* sendCancelled();
+          return;
+        }
+
+        yield* cancelActiveDialog(state, true);
+
+        const ownerSenderId = state.activeTurn.ownerSenderId;
+        const replyToMsgId = state.activeTurn.replyToMsgId;
+        const shortId = crypto.randomUUID().slice(0, 8);
+        let session: DialogSession;
+
+        switch (frame.method) {
+          case "form": {
+            const parsed = parseAskFormHtml(frame.html ?? "");
+            if (!parsed.ok) {
+              yield* sendCancelled(
+                `⚠️ 无法渲染交互表单（${parsed.error}），已自动取消。`,
+                replyToMsgId,
+              );
+              return;
+            }
+            session = createFormDialog(
+              uiRequestId,
+              shortId,
+              ownerSenderId,
+              parsed.form,
+            );
+            break;
+          }
+
+          case "confirm": {
+            session = createConfirmDialog(
+              uiRequestId,
+              shortId,
+              ownerSenderId,
+              frame.title ?? "确认操作",
+              frame.message ?? "",
+            );
+            break;
+          }
+
+          case "select": {
+            const options = frame.options ?? [];
+            if (options.length === 0) {
+              yield* sendCancelled(
+                "⚠️ 交互选择没有可用选项，已自动取消。",
+                replyToMsgId,
+              );
+              return;
+            }
+            session = createSelectDialog(
+              uiRequestId,
+              shortId,
+              ownerSenderId,
+              frame.title ?? "请选择",
+              options,
+              frame.optionDetails,
+            );
+            break;
+          }
+
+          case "input":
+          case "editor": {
+            if (frame.secret === true) {
+              yield* sendCancelled(
+                "⚠️ 安全策略禁止在 QQ 聊天中收集敏感/密码输入，已自动取消。",
+                replyToMsgId,
+              );
+              return;
+            }
+            session = createTextDialog(
+              uiRequestId,
+              shortId,
+              ownerSenderId,
+              frame.method,
+              frame.title ?? "请输入内容",
+              frame.placeholder ?? frame.prefill,
+            );
+            break;
+          }
+
+          default: {
+            yield* Effect.logWarning(
+              `Unsupported extension_ui_request method "${frame.method}" for ${state.chatKey}; cancelling`,
+            );
+            yield* sendCancelled();
+            return;
+          }
+        }
+
+        state.activeDialog = { session, replyToMsgId };
+        const view = session.renderCurrent();
+        yield* delivery.sendInteractivePrompt({
+          chatType: state.chatType,
+          targetId: state.targetId,
+          replyToMsgId,
+          content: view.content,
+          keyboard: view.keyboard,
+        });
+      });
+
+      const handleInteraction = Effect.fn("WorkerManager.handleInteraction")(
+        function* (state: ChatState, event: QQInteractionEvent) {
+          const dlg = state.activeDialog;
+          if (dlg === null) {
+            yield* Effect.logDebug(
+              `Ignoring interaction ${event.id} for ${state.chatKey}: no active dialog`,
+            );
+            return;
+          }
+          if (event.operatorOpenId !== dlg.session.ownerSenderId) {
+            yield* Effect.logDebug(
+              `Ignoring interaction ${event.id} from non-owner ${event.operatorOpenId} (owner=${dlg.session.ownerSenderId})`,
+            );
+            return;
+          }
+          const outcome = dlg.session.handleButton(event.buttonData);
+          if (outcome === null) {
+            yield* Effect.logDebug(
+              `Ignoring stale/unmatched button data "${event.buttonData}" for ${state.chatKey}`,
+            );
+            return;
+          }
+          yield* applyDialogOutcome(state, outcome, dlg.replyToMsgId);
+        },
+      );
 
       const requireIdle = (
         state: ChatState,
@@ -1164,6 +1463,24 @@ export class WorkerManager extends Context.Service<
             ? ({ _tag: "Prompt", text: msg.content } as const)
             : parseUserInput(msg.content);
 
+        // Route replies from the dialog owner directly into the active interactive dialog
+        // (while still allowing /help, /status, and /stop to work normally).
+        if (
+          state.activeDialog !== null &&
+          msg.senderId === state.activeDialog.session.ownerSenderId &&
+          parsed._tag !== "Help" &&
+          parsed._tag !== "Status" &&
+          parsed._tag !== "Stop"
+        ) {
+          state.activeDialog.replyToMsgId = msg.msgId;
+          if (state.activeTurn !== null) {
+            state.activeTurn.replyToMsgId = msg.msgId;
+          }
+          const outcome = state.activeDialog.session.handleText(msg.content);
+          yield* applyDialogOutcome(state, outcome, msg.msgId);
+          return;
+        }
+
         switch (parsed._tag) {
           case "Help": {
             yield* reply(state, msg.msgId, HELP_TEXT);
@@ -1173,6 +1490,7 @@ export class WorkerManager extends Context.Service<
           case "Stop": {
             const dropped = state.pendingQueue.length;
             state.pendingQueue.length = 0;
+            yield* cancelActiveDialog(state, true);
 
             if (state.activeTurn === null) {
               yield* reply(
@@ -1234,7 +1552,7 @@ export class WorkerManager extends Context.Service<
               `- OMP 进程：${runtimeConnected ? "已连接" : "空闲已释放"}`,
             );
             lines.push(
-              `- 任务状态：${state.activeTurn !== null ? "运行中" : "空闲"}（排队 ${state.pendingQueue.length} 条）`,
+              `- 任务状态：${state.activeDialog !== null ? "等待交互回答" : state.activeTurn !== null ? "运行中" : "空闲"}（排队 ${state.pendingQueue.length} 条）`,
             );
 
             if (runtimeConnected && state.runtime !== null) {
@@ -1621,9 +1939,11 @@ export class WorkerManager extends Context.Service<
 
           case "Prompt": {
             if (state.activeTurn !== null) {
-              // Messages with direct attachments queue cleanly instead of steering mid-stream.
+              // Messages with direct attachments, quotes, or arriving during an active
+              // interactive dialog queue cleanly instead of steering mid-stream.
               if (
                 state.runtime !== null &&
+                state.activeDialog === null &&
                 msg.attachments.length === 0 &&
                 msg.quoted === null
               ) {
@@ -1679,6 +1999,7 @@ export class WorkerManager extends Context.Service<
             binding: null,
             runtime: null,
             activeTurn: null,
+            activeDialog: null,
             pendingQueue: [],
           };
           const actorQueue = yield* Queue.unbounded<ActorMessage>();
@@ -1691,9 +2012,22 @@ export class WorkerManager extends Context.Service<
                   yield* handleInbound(state, actorQueue, event.msg);
                   break;
                 }
+                case "Interaction": {
+                  yield* handleInteraction(state, event.event);
+                  break;
+                }
+                case "ExtensionUIRequest": {
+                  yield* handleExtensionUIRequest(
+                    state,
+                    event.turnRequestId,
+                    event.frame,
+                  );
+                  break;
+                }
                 case "TurnDone": {
                   if (state.activeTurn?.requestId === event.requestId) {
                     state.activeTurn = null;
+                    yield* cancelActiveDialog(state, false);
                   }
                   if (
                     state.activeTurn === null &&
@@ -1772,6 +2106,28 @@ export class WorkerManager extends Context.Service<
         yield* Queue.offer(entry.queue, { _tag: "Inbound", msg });
       });
 
+      const dispatchInteraction = Effect.fn(
+        "WorkerManager.dispatchInteraction",
+      )(function* (event: QQInteractionEvent) {
+        const chatKey =
+          event.scene === "c2c"
+            ? makeChatKey("c2c", event.userOpenId || event.operatorOpenId)
+            : event.scene === "group"
+              ? makeChatKey("group", event.groupOpenId)
+              : "";
+        if (chatKey.length === 0) {
+          return;
+        }
+        const entry = workers.get(chatKey);
+        if (entry === undefined) {
+          yield* Effect.logDebug(
+            `Ignoring interaction ${event.id} for ${chatKey}: no active worker`,
+          );
+          return;
+        }
+        yield* Queue.offer(entry.queue, { _tag: "Interaction", event });
+      });
+
       const activeRuntimeCount = Effect.sync(() => {
         let count = 0;
         for (const entry of workers.values()) {
@@ -1784,6 +2140,7 @@ export class WorkerManager extends Context.Service<
 
       return WorkerManager.of({
         dispatch,
+        dispatchInteraction,
         activeRuntimeCount,
       });
     }),

@@ -17,12 +17,15 @@ export interface AppConfigShape {
     readonly allowedGroups: ReadonlySet<string>;
     readonly allowedGroupMembers: ReadonlySet<string>;
     readonly markdownSupport: boolean;
+    readonly inlineKeyboard: boolean;
     readonly c2cTyping: boolean;
     readonly c2cInterimLimit: number;
     readonly groupInterimLimit: number;
   };
   readonly omp: {
     readonly binary: string;
+    readonly rpcMode: "rpc" | "rpc-ui";
+    readonly noUi: boolean;
     readonly profile: Option.Option<string>;
     readonly extraArgs: ReadonlyArray<string>;
     readonly envDeny: ReadonlySet<string>;
@@ -128,6 +131,9 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
       const markdownSupport = yield* Config.Boolean("QQ_MARKDOWN_SUPPORT").pipe(
         Config.withDefault(true),
       );
+      const inlineKeyboard = yield* Config.Boolean("QQ_INLINE_KEYBOARD").pipe(
+        Config.withDefault(true),
+      );
       const c2cTyping = yield* Config.Boolean("QQ_C2C_TYPING").pipe(
         Config.withDefault(true),
       );
@@ -145,6 +151,15 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
       const binary = (yield* Config.String("OMP_BINARY").pipe(
         Config.withDefault("omp"),
       )).trim();
+      const rpcModeRaw = (yield* Config.String("OMP_RPC_MODE").pipe(
+        Config.withDefault("rpc-ui"),
+      ))
+        .trim()
+        .toLowerCase();
+      const rpcMode: "rpc" | "rpc-ui" = rpcModeRaw === "rpc" ? "rpc" : "rpc-ui";
+      const noUi = yield* Config.Boolean("OMP_NO_UI").pipe(
+        Config.withDefault(true),
+      );
       const profileRaw = (yield* Config.String("OMP_PROFILE").pipe(
         Config.withDefault(""),
       )).trim();
@@ -277,12 +292,15 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
           allowedGroups: parseCsvSet(allowedGroupsRaw),
           allowedGroupMembers: parseCsvSet(allowedGroupMembersRaw),
           markdownSupport,
+          inlineKeyboard,
           c2cTyping,
           c2cInterimLimit,
           groupInterimLimit,
         },
         omp: {
           binary,
+          rpcMode,
+          noUi,
           profile:
             profileRaw.length > 0 ? Option.some(profileRaw) : Option.none(),
           extraArgs: parseShellArgs(extraArgsRaw),

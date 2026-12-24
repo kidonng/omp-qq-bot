@@ -13,7 +13,9 @@ import {
   Schema,
   Stream,
 } from "effect";
+import { AppConfig } from "../config.ts";
 import { QQAuth } from "./auth.ts";
+import { parseInteractionEvent, type QQInteractionEvent } from "./keyboard.ts";
 import { QQRest } from "./rest.ts";
 import {
   C2CMessageEventSchema,
@@ -24,6 +26,7 @@ import {
   type InboundAttachment,
   type InboundMessage,
   INTENT_GROUP_AND_C2C,
+  INTENT_INTERACTION,
   isSessionInvalidCloseCode,
   makeChatKey,
   normalizeAttachment,
@@ -64,17 +67,23 @@ export class QQGateway extends Context.Service<
   QQGateway,
   {
     readonly inbound: Stream.Stream<InboundMessage>;
+    readonly interactions: Stream.Stream<QQInteractionEvent>;
     readonly run: Effect.Effect<void, QQGatewayError>;
   }
 >()("omp-qq-bot/qq/QQGateway") {
   static readonly layer = Layer.effect(
     QQGateway,
     Effect.gen(function* () {
+      const config = yield* AppConfig;
       const auth = yield* QQAuth;
       const rest = yield* QQRest;
       const inboundQueue = yield* Queue.bounded<InboundMessage, Cause.Done>(
         256,
       );
+      const interactionQueue = yield* Queue.bounded<
+        QQInteractionEvent,
+        Cause.Done
+      >(128);
       const sessionRef = yield* Ref.make<SessionState>({
         sessionId: null,
         lastSeq: null,
@@ -113,11 +122,14 @@ export class QQGateway extends Context.Service<
               `Sent QQ Gateway Resume (session_id=${session.sessionId}, seq=${session.lastSeq})`,
             );
           } else {
+            const intents = config.qq.inlineKeyboard
+              ? INTENT_GROUP_AND_C2C | INTENT_INTERACTION
+              : INTENT_GROUP_AND_C2C;
             yield* sendJson(ws, {
               op: 2,
               d: {
                 token: `QQBot ${token}`,
-                intents: INTENT_GROUP_AND_C2C,
+                intents,
                 shard: [0, 1],
                 properties: {
                   $os: process.platform,
@@ -126,7 +138,9 @@ export class QQGateway extends Context.Service<
                 },
               },
             });
-            yield* Effect.logInfo("Sent QQ Gateway Identify");
+            yield* Effect.logInfo(
+              `Sent QQ Gateway Identify (intents=${intents})`,
+            );
           }
         },
       );
@@ -264,6 +278,27 @@ export class QQGateway extends Context.Service<
               recentMessages,
             };
             yield* Queue.offer(inboundQueue, inboundMsg);
+            return;
+          }
+
+          if (eventType === "INTERACTION_CREATE") {
+            const event = parseInteractionEvent(data);
+            if (event === null) {
+              yield* Effect.logWarning(
+                "Ignoring malformed INTERACTION_CREATE payload",
+              );
+              return;
+            }
+            yield* rest
+              .ackInteraction(event.id, 0)
+              .pipe(
+                Effect.catch((err) =>
+                  Effect.logWarning(
+                    `Failed to ACK QQ interaction ${event.id}: ${err.message}`,
+                  ),
+                ),
+              );
+            yield* Queue.offer(interactionQueue, event);
             return;
           }
 
@@ -595,12 +630,20 @@ export class QQGateway extends Context.Service<
           );
           yield* Effect.sleep(Duration.seconds(delaySec));
         }
-      }).pipe(Effect.ensuring(Queue.end(inboundQueue)));
+      }).pipe(
+        Effect.ensuring(
+          Effect.all([Queue.end(inboundQueue), Queue.end(interactionQueue)], {
+            discard: true,
+          }),
+        ),
+      );
 
       const inbound = Stream.fromQueue(inboundQueue);
+      const interactions = Stream.fromQueue(interactionQueue);
 
       return QQGateway.of({
         inbound,
+        interactions,
         run,
       });
     }),

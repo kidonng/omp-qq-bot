@@ -35,6 +35,8 @@ import {
 
 export interface SpawnOmpOptions {
   readonly binary: string;
+  readonly rpcMode?: "rpc" | "rpc-ui";
+  readonly noUi?: boolean;
   readonly profile: Option.Option<string>;
   readonly extraArgs: ReadonlyArray<string>;
   readonly envDeny: ReadonlySet<string>;
@@ -83,6 +85,9 @@ export interface OmpClientHandle {
     text: string,
     isError?: boolean,
   ): Effect.Effect<void, OmpRpcError>;
+  sendExtensionUIResponse(
+    response: Record<string, unknown>,
+  ): Effect.Effect<void, OmpRpcError>;
   abort(): Effect.Effect<void, OmpRpcError>;
   openSession(options: {
     readonly sessionDir?: string;
@@ -130,7 +135,12 @@ const buildFilteredEnv = (
 };
 
 const buildOmpArgs = (options: SpawnOmpOptions): Array<string> => {
-  const args: Array<string> = ["--mode", "rpc", "--no-ui"];
+  const mode = options.rpcMode ?? "rpc-ui";
+  const noUi = options.noUi ?? true;
+  const args: Array<string> = ["--mode", mode];
+  if (noUi) {
+    args.push("--no-ui");
+  }
   if (Option.isSome(options.profile)) {
     args.push("--profile", options.profile.value);
   }
@@ -533,6 +543,15 @@ export const spawnOmpClient = Effect.fn("OmpClient.spawn")(function* (
     },
   );
 
+  const sendExtensionUIResponse = Effect.fn(
+    "OmpClient.sendExtensionUIResponse",
+  )(function* (response: Record<string, unknown>) {
+    yield* writeCommand({
+      ...response,
+      type: "extension_ui_response",
+    });
+  });
+
   const abort = Effect.fn("OmpClient.abort")(function* () {
     yield* callWithId("abort", undefined, Duration.seconds(15));
   });
@@ -700,6 +719,7 @@ export const spawnOmpClient = Effect.fn("OmpClient.spawn")(function* (
     prompt,
     setHostTools,
     sendHostToolResult,
+    sendExtensionUIResponse,
     abort,
     openSession,
     newSession,

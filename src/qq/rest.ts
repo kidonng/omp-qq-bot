@@ -2,6 +2,7 @@ import { Context, Effect, Layer, Predicate, Schema } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import type { ChatType } from "../db/store.ts";
 import { QQAuth } from "./auth.ts";
+import type { InlineKeyboard } from "./keyboard.ts";
 import {
   GatewayResponseSchema,
   isFinalQQErrorCode,
@@ -25,10 +26,12 @@ export interface SendMessageParams {
   readonly replyToMsgId: string | null;
   readonly msgSeq: number;
   readonly markdown: boolean;
+  readonly keyboard?: InlineKeyboard | null;
 }
 
 export interface SendMessageResult {
   readonly id: string | null;
+  readonly refIdx: string | null;
 }
 
 export interface SendTypingParams {
@@ -81,6 +84,10 @@ export class QQRest extends Context.Service<
     sendTyping(
       params: SendTypingParams,
     ): Effect.Effect<void, QQAuthError | QQApiError>;
+    ackInteraction(
+      interactionId: string,
+      code?: number,
+    ): Effect.Effect<void, QQAuthError | QQApiError>;
   }
 >()("omp-qq-bot/qq/QQRest") {
   static readonly layer = Layer.effect(
@@ -90,7 +97,7 @@ export class QQRest extends Context.Service<
       const httpClient = yield* HttpClient.HttpClient;
 
       const executeJson = Effect.fn("QQRest.executeJson")(function* (
-        method: "GET" | "POST",
+        method: "GET" | "POST" | "PUT",
         path: string,
         body?: unknown,
         allowAuthRetry = true,
@@ -99,9 +106,13 @@ export class QQRest extends Context.Service<
         const baseRequest =
           method === "GET"
             ? HttpClientRequest.get(`${QQ_API_BASE}${path}`)
-            : HttpClientRequest.post(`${QQ_API_BASE}${path}`).pipe(
-                HttpClientRequest.bodyJsonUnsafe(body ?? {}),
-              );
+            : method === "PUT"
+              ? HttpClientRequest.put(`${QQ_API_BASE}${path}`).pipe(
+                  HttpClientRequest.bodyJsonUnsafe(body ?? {}),
+                )
+              : HttpClientRequest.post(`${QQ_API_BASE}${path}`).pipe(
+                  HttpClientRequest.bodyJsonUnsafe(body ?? {}),
+                );
 
         const request = baseRequest.pipe(
           HttpClientRequest.setHeader("Authorization", `QQBot ${token}`),
@@ -211,14 +222,22 @@ export class QQRest extends Context.Service<
         if (params.replyToMsgId !== null && params.replyToMsgId.length > 0) {
           payload.msg_id = params.replyToMsgId;
         }
+        if (
+          params.markdown &&
+          params.keyboard !== undefined &&
+          params.keyboard !== null
+        ) {
+          payload.keyboard = params.keyboard;
+        }
 
         const raw = yield* executeJson("POST", path, payload);
         const decoded = yield* decodeSendMessageResponse(raw).pipe(
-          Effect.orElseSucceed(() => ({ id: undefined })),
+          Effect.orElseSucceed(() => ({ id: undefined, ext_info: undefined })),
         );
 
         return {
           id: decoded.id ?? null,
+          refIdx: decoded.ext_info?.ref_idx ?? null,
         };
       });
 
@@ -248,11 +267,12 @@ export class QQRest extends Context.Service<
 
         const raw = yield* executeJson("POST", path, payload);
         const decoded = yield* decodeSendMessageResponse(raw).pipe(
-          Effect.orElseSucceed(() => ({ id: undefined })),
+          Effect.orElseSucceed(() => ({ id: undefined, ext_info: undefined })),
         );
 
         return {
           id: decoded.id ?? null,
+          refIdx: decoded.ext_info?.ref_idx ?? null,
         };
       });
 
@@ -272,12 +292,20 @@ export class QQRest extends Context.Service<
         yield* executeJson("POST", path, body);
       });
 
+      const ackInteraction = Effect.fn("QQRest.ackInteraction")(function* (
+        interactionId: string,
+        code = 0,
+      ) {
+        yield* executeJson("PUT", `/interactions/${interactionId}`, { code });
+      });
+
       return QQRest.of({
         getGatewayUrl,
         postJson,
         sendMessage,
         sendRichMedia,
         sendTyping,
+        ackInteraction,
       });
     }),
   );

@@ -18,6 +18,7 @@ import {
   type OutboxItem,
 } from "../db/store.ts";
 import { QQRest, type SendMessageResult } from "../qq/rest.ts";
+import type { InlineKeyboard } from "../qq/keyboard.ts";
 import {
   type QQApiError,
   type QQAuthError,
@@ -77,11 +78,22 @@ export interface SendMediaSyncParams {
   readonly caption: string | null;
 }
 
+export interface SendInteractivePromptParams {
+  readonly chatType: ChatType;
+  readonly targetId: string;
+  readonly replyToMsgId: string | null;
+  readonly content: string;
+  readonly keyboard: InlineKeyboard | null;
+}
+
 export class DeliveryService extends Context.Service<
   DeliveryService,
   {
     readonly outboxMediaRootDir: string;
     enqueue(input: EnqueueOutboxInput): Effect.Effect<number>;
+    sendInteractivePrompt(
+      params: SendInteractivePromptParams,
+    ): Effect.Effect<void>;
     sendMediaSync(
       params: SendMediaSyncParams,
     ): Effect.Effect<void, QQUploadError | QQApiError | QQAuthError>;
@@ -177,11 +189,18 @@ export class DeliveryService extends Context.Service<
           replyToMsgId: string | null,
           chunk: string,
           label: string,
+          keyboard: InlineKeyboard | null = null,
         ): Effect.fn.Return<SendMessageResult, QQApiError | QQAuthError> {
           const seqKey = replyToMsgId ?? targetId;
           const markdown = config.qq.markdownSupport;
+          const effectiveKeyboard =
+            markdown && config.qq.inlineKeyboard ? keyboard : null;
 
-          const attemptSend = (msgId: string | null, useMarkdown: boolean) =>
+          const attemptSend = (
+            msgId: string | null,
+            useMarkdown: boolean,
+            kb: InlineKeyboard | null,
+          ) =>
             Effect.gen(function* () {
               const msgSeq = yield* nextMsgSeq(seqKey);
               return yield* rest.sendMessage({
@@ -191,17 +210,40 @@ export class DeliveryService extends Context.Service<
                 replyToMsgId: msgId,
                 msgSeq,
                 markdown: useMarkdown,
+                keyboard: kb,
               });
             });
 
-          return yield* attemptSend(replyToMsgId, markdown).pipe(
+          return yield* attemptSend(
+            replyToMsgId,
+            markdown,
+            effectiveKeyboard,
+          ).pipe(
             Effect.catchTag("QQApiError", (err) => {
               if (replyToMsgId !== null && hasPassiveFallbackCode(err)) {
                 return Effect.gen(function* () {
                   yield* Effect.logWarning(
                     `Passive reply failed (code=${err.qqCode ?? err.errCode}) for ${label}; retrying without msg_id`,
                   );
-                  return yield* attemptSend(null, markdown);
+                  return yield* attemptSend(null, markdown, effectiveKeyboard);
+                });
+              }
+              if (
+                effectiveKeyboard !== null &&
+                err.status === 400 &&
+                !err.permanent
+              ) {
+                return Effect.gen(function* () {
+                  yield* Effect.logWarning(
+                    `Inline keyboard rejected for ${label} (${err.message}); retrying without keyboard`,
+                  );
+                  return yield* attemptSend(replyToMsgId, markdown, null).pipe(
+                    Effect.catchTag("QQApiError", (mdErr) =>
+                      markdown && mdErr.status === 400 && !mdErr.permanent
+                        ? attemptSend(replyToMsgId, false, null)
+                        : Effect.fail(mdErr),
+                    ),
+                  );
                 });
               }
               if (markdown && err.status === 400 && !err.permanent) {
@@ -209,7 +251,7 @@ export class DeliveryService extends Context.Service<
                   yield* Effect.logWarning(
                     `Markdown send rejected for ${label} (${err.message}); falling back to plain text`,
                   );
-                  return yield* attemptSend(replyToMsgId, false);
+                  return yield* attemptSend(replyToMsgId, false, null);
                 });
               }
               return Effect.fail(err);
@@ -217,6 +259,61 @@ export class DeliveryService extends Context.Service<
           );
         },
       );
+
+      const sendInteractivePrompt = Effect.fn(
+        "DeliveryService.sendInteractivePrompt",
+      )(function* (params: SendInteractivePromptParams) {
+        const chunks = chunkMarkdown(params.content);
+        if (chunks.length === 0) {
+          return;
+        }
+        const result = yield* Effect.forEach(
+          chunks,
+          (chunk, idx) =>
+            sendTextChunk(
+              params.chatType,
+              params.targetId,
+              params.replyToMsgId,
+              chunk,
+              "interactive_prompt",
+              idx === chunks.length - 1 ? params.keyboard : null,
+            ),
+          { concurrency: 1 },
+        ).pipe(Effect.result);
+
+        if (Result.isSuccess(result)) {
+          if (params.chatType === "group" && config.groupContext.enabled) {
+            const first = result.success[0];
+            if (first?.id) {
+              yield* store.recordGroupMessage(
+                {
+                  groupOpenId: params.targetId,
+                  msgId: first.id,
+                  msgIdx: first.refIdx,
+                  senderId: "__bot__",
+                  senderName: "Bot",
+                  isBot: true,
+                  content: params.content,
+                  attachmentsJson: null,
+                },
+                config.groupContext.storeLimit,
+              );
+            }
+          }
+          return;
+        }
+
+        yield* Effect.logWarning(
+          `Direct interactive prompt send failed (${result.failure.message}); falling back to outbox text delivery`,
+        );
+        yield* enqueue({
+          chatKey: `${params.chatType}:${params.targetId}`,
+          chatType: params.chatType,
+          targetId: params.targetId,
+          replyToMsgId: params.replyToMsgId,
+          content: params.content,
+        }).pipe(Effect.ignore);
+      });
 
       const sendRichMediaWithFallback = Effect.fn(
         "DeliveryService.sendRichMediaWithFallback",
@@ -427,11 +524,12 @@ export class DeliveryService extends Context.Service<
           yield* store.markOutboxSent(item.id);
           if (item.chat_type === "group" && config.groupContext.enabled) {
             const firstId = result.success[0]?.id ?? `bot_outbox_${item.id}`;
+            const firstRefIdx = result.success[0]?.refIdx ?? null;
             yield* store.recordGroupMessage(
               {
                 groupOpenId: item.target_id,
                 msgId: firstId,
-                msgIdx: null,
+                msgIdx: firstRefIdx,
                 senderId: "__bot__",
                 senderName: "Bot",
                 isBot: true,
@@ -494,6 +592,7 @@ export class DeliveryService extends Context.Service<
       return DeliveryService.of({
         outboxMediaRootDir,
         enqueue,
+        sendInteractivePrompt,
         sendMediaSync,
         sendC2CTyping,
         run,

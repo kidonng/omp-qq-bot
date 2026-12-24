@@ -6,6 +6,7 @@ export const QQ_API_BASE = "https://api.sgroup.qq.com";
 export const QQ_GATEWAY_PATH = "/gateway";
 
 export const INTENT_GROUP_AND_C2C = 1 << 25;
+export const INTENT_INTERACTION = 1 << 26;
 
 export const MSG_TYPE_TEXT = 0;
 export const MSG_TYPE_MARKDOWN = 2;
@@ -112,6 +113,11 @@ export const GatewayResponseSchema = Schema.Struct({
 export const SendMessageResponseSchema = Schema.Struct({
   id: Schema.optional(Schema.String),
   timestamp: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
+  ext_info: Schema.optional(
+    Schema.Struct({
+      ref_idx: Schema.optional(Schema.String),
+    }),
+  ),
 });
 
 export const GatewayPayloadSchema = Schema.Struct({

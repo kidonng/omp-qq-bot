@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Bridge service connecting [OMP](https://omp.sh) (`omp --mode rpc`) to the official [QQ Bot API v2](https://bot.q.qq.com/wiki/develop/api-v2/) over WebSocket and REST.
+Bridge service connecting [OMP](https://omp.sh) (`omp --mode rpc-ui --no-ui`) to the official [QQ Bot API v2](https://bot.q.qq.com/wiki/develop/api-v2/) over WebSocket and REST.
 
 ## Stack and Conventions
 
@@ -21,22 +21,24 @@ Bridge service connecting [OMP](https://omp.sh) (`omp --mode rpc`) to the offici
 - `src/db/client.ts`, `src/db/store.ts`: SQLite client (`@effect/sql-sqlite-bun`), migrations, and `BridgeStore` (`bindings`, `seen_messages`, `outbox`, `group_messages` sliding window with per-binding incremental cursor).
 - `src/qq/`:
   - `schema.ts`: QQ Gateway / REST schemas, error code classification, `InboundMessage`, `parseMessageSceneExt` (`msg_idx`/`ref_msg_idx`), `normalizeGroupContentWithMentions`, and `parseQQMsgElements` (quoted messages + recent group context).
+  - `keyboard.ts`: QQ Inline Keyboard builder (`buildInlineKeyboard`) and `INTERACTION_CREATE` parser (`parseInteractionEvent`).
   - `auth.ts`: `QQAuth` single-flight `AccessToken` manager (refreshes 60s before expiry).
-  - `rest.ts`: `QQRest` client (`/gateway`, C2C/Group text & RichMedia `msg_type=7`, C2C `input_notify`).
+  - `rest.ts`: `QQRest` client (`/gateway`, C2C/Group text + optional Inline Keyboard & RichMedia `msg_type=7`, C2C `input_notify`, `PUT /interactions/{id}` ACK, `ext_info.ref_idx` extraction).
   - `upload.ts`: `QQUploader` local chunked upload to Tencent COS (`upload_prepare` → COS `PUT` → `upload_part_finish` → `/files`) and URL upload.
-  - `gateway.ts`: `QQGateway` WebSocket lifecycle (Intent `1 << 25`, `C2C_MESSAGE_CREATE`, `GROUP_AT_MESSAGE_CREATE`, `GROUP_MESSAGE_CREATE` with `mentions[].is_you` detection, Op 10/2/6/1/11/7/9, heartbeat ACK watchdog, reconnect backoff).
+  - `gateway.ts`: `QQGateway` WebSocket lifecycle (Intent `(1 << 25) | (1 << 26)` when `QQ_INLINE_KEYBOARD=true`, `C2C_MESSAGE_CREATE`, `GROUP_AT_MESSAGE_CREATE`, `GROUP_MESSAGE_CREATE` with `mentions[].is_you` detection, `INTERACTION_CREATE` with immediate ACK, Op 10/2/6/1/11/7/9, heartbeat ACK watchdog, reconnect backoff).
 - `src/media/`:
   - `inbound.ts`: `InboundMediaService` authenticated QQ CDN downloads, SSRF checks, `Bun.Image` off-thread resizing to stay within OMP's 1 MiB stdin frame limit, tiered inline budgets (current > quoted; recent group messages never auto-inlined), and retention cleanup.
 - `src/omp/`:
-  - `protocol.ts`: OMP RPC v2 frame schemas, host tool definitions/frames, and assistant message extractor (including `isInterim` detection).
+  - `protocol.ts`: OMP RPC v2 frame schemas (including `extension_ui_request`), host tool definitions/frames, and assistant message extractor (including `isInterim` detection).
   - `frame-decoder.ts`: Strict JSONL + protocol v2 `rpc_chunk` reassembler.
-  - `client.ts`: `spawnOmpClient` (`ChildProcessSpawner` + `Effect.acquireRelease`, env denylist filtering, `ready` → `negotiate_protocol(2)` handshake, `prompt` with `images`, `setHostTools` / `sendHostToolResult`, request ID correlation, graceful stdin EOF shutdown).
+  - `client.ts`: `spawnOmpClient` (`ChildProcessSpawner` + `Effect.acquireRelease`, configurable `OMP_RPC_MODE` / `OMP_NO_UI`, env denylist filtering, `ready` → `negotiate_protocol(2)` handshake, `prompt` with `images`, `setHostTools` / `sendHostToolResult`, `sendExtensionUIResponse`, request ID correlation, graceful stdin EOF shutdown).
 - `src/bridge/`:
   - `commands.ts`: Bridge slash command parser (`/new`, `/resume`, `/close`, `/stop`, `/followup`, `/status`, `/model`, `/thinking`, `/compact`, `/help`); unrecognized slash inputs pass through to OMP.
   - `chunker.ts`: Markdown fence-safe message splitter (≤ 4000 chars per QQ message).
-  - `delivery.ts`: Outbox-backed `DeliveryService` (text + background media snapshots) with monotonic `msg_seq`, passive-to-proactive fallback, and Markdown-to-plain-text fallback.
-  - `worker.ts`: `WorkerManager` per-chat serialized actors, unbound auto-session creation, immediate quota-capped interim message delivery, `qq_send_media` host tool with configurable path confinement (`QQ_OUTBOUND_ALLOW_ANY_PATH`) and tiered sync/async upload (`QQ_OUTBOUND_SYNC_MAX_BYTES`), live `steer`, bounded followup queue, `maxWorkers` eviction, and idle runtime reaping.
-  - `router.ts`: `BridgeRouter` ACL enforcement (`QQ_ALLOWED_USERS`, `QQ_ALLOWED_GROUPS`, optional `QQ_ALLOWED_GROUP_MEMBERS`) and persistent `msg_id` deduplication.
+  - `interactive.ts`: Zero-dependency HTML `<form>` parser (`parseAskFormHtml`) and step-by-step interactive `DialogSession` state machines (`form`, `confirm`, `select`, `input`, `editor`) supporting Inline Keyboard clicks and text reply fallback.
+  - `delivery.ts`: Outbox-backed `DeliveryService` (text + background media snapshots) and direct `sendInteractivePrompt` (Inline Keyboard with keyboard-stripped / plain-text fallback), monotonic `msg_seq`, passive-to-proactive fallback.
+  - `worker.ts`: `WorkerManager` per-chat serialized actors, unbound auto-session creation, immediate quota-capped interim message delivery, `extension_ui_request` dialog orchestration (`form`/`confirm`/`select`/`input`/`editor`/`cancel`), `qq_send_media` host tool with configurable path confinement (`QQ_OUTBOUND_ALLOW_ANY_PATH`) and tiered sync/async upload (`QQ_OUTBOUND_SYNC_MAX_BYTES`), live `steer`, bounded followup queue, `maxWorkers` eviction, and idle runtime reaping.
+  - `router.ts`: `BridgeRouter` ACL enforcement (`QQ_ALLOWED_USERS`, `QQ_ALLOWED_GROUPS`, optional `QQ_ALLOWED_GROUP_MEMBERS`) for both messages and `INTERACTION_CREATE` events, plus persistent `msg_id` deduplication.
 - `src/main.ts`: Layer wiring and `BunRuntime.runMain` entrypoint.
 - `test/`: Unit tests and real OMP RPC integration tests.
 - `dev/`: Local SnowLuma container setup for end-to-end testing with a real QQ account (see `dev/AGENTS.md`). Not part of the bridge runtime architecture.

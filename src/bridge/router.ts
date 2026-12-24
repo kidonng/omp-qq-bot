@@ -2,6 +2,7 @@ import { Context, Duration, Effect, Layer, Stream } from "effect";
 import { AppConfig, type AppConfigShape } from "../config.ts";
 import { BridgeStore } from "../db/store.ts";
 import { QQGateway } from "../qq/gateway.ts";
+import type { QQInteractionEvent } from "../qq/keyboard.ts";
 import type { InboundMessage } from "../qq/schema.ts";
 import { WorkerManager } from "./worker.ts";
 
@@ -23,10 +24,35 @@ export const isAuthorizedMessage = (
   return config.allowedGroupMembers.has(msg.senderId);
 };
 
+export const isAuthorizedInteraction = (
+  config: AppConfigShape["qq"],
+  event: QQInteractionEvent,
+): boolean => {
+  if (event.scene === "c2c") {
+    const userId = event.userOpenId || event.operatorOpenId;
+    return userId.length > 0 && config.allowedUsers.has(userId);
+  }
+  if (event.scene === "group") {
+    if (
+      event.groupOpenId.length === 0 ||
+      !config.allowedGroups.has(event.groupOpenId)
+    ) {
+      return false;
+    }
+    if (config.allowedGroupMembers.size === 0) {
+      return true;
+    }
+    const memberId = event.groupMemberOpenId || event.operatorOpenId;
+    return memberId.length > 0 && config.allowedGroupMembers.has(memberId);
+  }
+  return false;
+};
+
 export class BridgeRouter extends Context.Service<
   BridgeRouter,
   {
     handleInbound(msg: InboundMessage): Effect.Effect<boolean>;
+    handleInteraction(event: QQInteractionEvent): Effect.Effect<boolean>;
     readonly run: Effect.Effect<void>;
   }
 >()("omp-qq-bot/bridge/BridgeRouter") {
@@ -102,6 +128,22 @@ export class BridgeRouter extends Context.Service<
         return true;
       });
 
+      const handleInteraction = Effect.fn("BridgeRouter.handleInteraction")(
+        function* (event: QQInteractionEvent) {
+          if (!isAuthorizedInteraction(config.qq, event)) {
+            yield* Effect.logWarning(
+              `Rejected unauthorized interaction (scene=${event.scene}, group=${event.groupOpenId || "-"}, operator=${event.operatorOpenId || "-"}, id=${event.id})`,
+            );
+            return false;
+          }
+          yield* Effect.logInfo(
+            `Inbound ${event.scene} interaction (id=${event.id}, operator=${event.operatorOpenId}, data=${event.buttonData})`,
+          );
+          yield* workers.dispatchInteraction(event);
+          return true;
+        },
+      );
+
       // Periodic cleanup of expired dedup records.
       yield* Effect.forkScoped(
         Effect.forever(
@@ -112,13 +154,23 @@ export class BridgeRouter extends Context.Service<
         ),
       );
 
-      const run = gateway.inbound.pipe(
-        Stream.runForEach((msg) => handleInbound(msg).pipe(Effect.asVoid)),
-        Effect.withSpan("BridgeRouter.run"),
-      );
+      const run = Effect.all(
+        [
+          gateway.inbound.pipe(
+            Stream.runForEach((msg) => handleInbound(msg).pipe(Effect.asVoid)),
+          ),
+          gateway.interactions.pipe(
+            Stream.runForEach((event) =>
+              handleInteraction(event).pipe(Effect.asVoid),
+            ),
+          ),
+        ],
+        { concurrency: "unbounded", discard: true },
+      ).pipe(Effect.withSpan("BridgeRouter.run"));
 
       return BridgeRouter.of({
         handleInbound,
+        handleInteraction,
         run,
       });
     }),

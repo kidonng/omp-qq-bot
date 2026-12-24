@@ -46,6 +46,7 @@ const InboundMediaLive = InboundMediaService.layer.pipe(
 const QQGatewayLive = QQGateway.layer.pipe(
   Layer.provide(QQRestLive),
   Layer.provide(QQAuthLive),
+  Layer.provide(BaseLive),
 );
 
 const DeliveryLive = DeliveryService.layer.pipe(
@@ -86,7 +87,7 @@ const program = Effect.gen(function* () {
   const router = yield* BridgeRouter;
 
   yield* Effect.logInfo(
-    `Starting omp-qq-bot (appId=${config.qq.appId}, profile=${Option.getOrElse(config.omp.profile, () => "default")}, markdown=${config.qq.markdownSupport}, allowedUsers=${config.qq.allowedUsers.size}, allowedGroups=${config.qq.allowedGroups.size}, allowedGroupMembers=${config.qq.allowedGroupMembers.size})`,
+    `Starting omp-qq-bot (appId=${config.qq.appId}, profile=${Option.getOrElse(config.omp.profile, () => "default")}, rpcMode=${config.omp.rpcMode}, noUi=${config.omp.noUi}, markdown=${config.qq.markdownSupport}, inlineKeyboard=${config.qq.inlineKeyboard}, allowedUsers=${config.qq.allowedUsers.size}, allowedGroups=${config.qq.allowedGroups.size}, allowedGroupMembers=${config.qq.allowedGroupMembers.size})`,
   );
 
   yield* Effect.all([delivery.run, router.run, gateway.run], {

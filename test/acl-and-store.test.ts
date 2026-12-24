@@ -1,10 +1,14 @@
 import { BunServices } from "@effect/platform-bun";
 import { describe, expect, test } from "bun:test";
 import { Effect, Layer, Option, Redacted } from "effect";
-import { isAuthorizedMessage } from "../src/bridge/router.ts";
+import {
+  isAuthorizedInteraction,
+  isAuthorizedMessage,
+} from "../src/bridge/router.ts";
 import type { AppConfigShape } from "../src/config.ts";
 import { makeSqliteLayer } from "../src/db/client.ts";
 import { BridgeStore } from "../src/db/store.ts";
+import type { QQInteractionEvent } from "../src/qq/keyboard.ts";
 import type { InboundMessage } from "../src/qq/schema.ts";
 
 const makeQQConfig = (
@@ -16,6 +20,7 @@ const makeQQConfig = (
   allowedGroups: new Set(["group-1"]),
   allowedGroupMembers: new Set(),
   markdownSupport: true,
+  inlineKeyboard: true,
   c2cTyping: true,
   c2cInterimLimit: 2,
   groupInterimLimit: 10,
@@ -101,6 +106,52 @@ describe("isAuthorizedMessage", () => {
           senderId: "member-b",
         }),
       ),
+    ).toBe(false);
+  });
+
+  test("enforces ACL on QQ interaction events", () => {
+    const cfg = makeQQConfig({ allowedGroupMembers: new Set(["member-a"]) });
+    const baseEvent: QQInteractionEvent = {
+      id: "int-1",
+      type: 11,
+      chatTypeCode: 2,
+      scene: "c2c",
+      groupOpenId: "",
+      groupMemberOpenId: "",
+      userOpenId: "user-1",
+      operatorOpenId: "user-1",
+      buttonData: "ui:abc:0:opt:0",
+      buttonId: "o0",
+    };
+    expect(isAuthorizedInteraction(cfg, baseEvent)).toBe(true);
+    expect(
+      isAuthorizedInteraction(cfg, {
+        ...baseEvent,
+        userOpenId: "user-2",
+        operatorOpenId: "user-2",
+      }),
+    ).toBe(false);
+    expect(
+      isAuthorizedInteraction(cfg, {
+        ...baseEvent,
+        chatTypeCode: 1,
+        scene: "group",
+        groupOpenId: "group-1",
+        groupMemberOpenId: "member-a",
+        userOpenId: "",
+        operatorOpenId: "member-a",
+      }),
+    ).toBe(true);
+    expect(
+      isAuthorizedInteraction(cfg, {
+        ...baseEvent,
+        chatTypeCode: 1,
+        scene: "group",
+        groupOpenId: "group-1",
+        groupMemberOpenId: "member-b",
+        userOpenId: "",
+        operatorOpenId: "member-b",
+      }),
     ).toBe(false);
   });
 });

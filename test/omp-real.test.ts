@@ -15,6 +15,8 @@ describe("OmpClient real RPC integration", () => {
 
           const client = yield* spawnOmpClient({
             binary: "omp",
+            rpcMode: "rpc-ui",
+            noUi: true,
             profile: Option.some("omp-qq-bot"),
             extraArgs: [],
             // Exclude NODE_ENV so bun test's NODE_ENV=test does not alter omp's profile loading.
