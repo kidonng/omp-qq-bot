@@ -41,6 +41,40 @@ export interface PreparedInboundPrompt {
   readonly savedPaths: ReadonlyArray<string>;
 }
 
+const sanitizeSenderLabel = (raw: string): string =>
+  raw
+    .replace(/[\r\n[\]]/g, " ")
+    .trim()
+    .slice(0, 64);
+
+/**
+ * Formats the current user message text for OMP, adding a `[nickname]: ` prefix
+ * in group chats while leaving C2C messages and native OMP slash commands intact.
+ */
+export const formatPromptMessageText = (
+  msg: Pick<InboundMessage, "chatType" | "senderId" | "senderName">,
+  text: string,
+  hasAttachments = false,
+): string => {
+  const trimmed = text.trim();
+  if (msg.chatType !== "group") {
+    return trimmed;
+  }
+  // Preserve OMP native slash commands (e.g. /skill:..., /session ...) at start of prompt.
+  if (trimmed.startsWith("/")) {
+    return trimmed;
+  }
+  const rawLabel =
+    msg.senderName !== null && msg.senderName.trim().length > 0
+      ? msg.senderName
+      : msg.senderId.slice(0, 8);
+  const label = sanitizeSenderLabel(rawLabel) || "member";
+  if (trimmed.length === 0) {
+    return hasAttachments ? `[${label}] 发送了以下附件：` : "";
+  }
+  return `[${label}]: ${trimmed}`;
+};
+
 const isPrivateHostname = (host: string): boolean => {
   const lower = host.toLowerCase().replace(/^\[|\]$/g, "");
   if (
@@ -371,7 +405,7 @@ export class InboundMediaService extends Context.Service<
           const hasRecent = msg.recentMessages.length > 0;
           if (!hasCurrentAttachments && !hasQuoted && !hasRecent) {
             return {
-              text: msg.content,
+              text: formatPromptMessageText(msg, msg.content, false),
               images: [],
               savedPaths: [],
             };
@@ -544,8 +578,13 @@ export class InboundMediaService extends Context.Service<
             }
           }
 
-          if (msg.content.length > 0) {
-            sections.push(msg.content);
+          const formattedContent = formatPromptMessageText(
+            msg,
+            msg.content,
+            currentNotes.length > 0,
+          );
+          if (formattedContent.length > 0) {
+            sections.push(formattedContent);
           }
 
           if (currentNotes.length > 0) {

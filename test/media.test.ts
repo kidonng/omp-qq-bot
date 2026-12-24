@@ -4,6 +4,7 @@ import { Effect, FileSystem, Option, Path, Result } from "effect";
 import { resolveConfinedOutboundPath } from "../src/bridge/worker.ts";
 import {
   buildInlineImagePreview,
+  formatPromptMessageText,
   isSafeRemoteUrl,
 } from "../src/media/inbound.ts";
 import {
@@ -12,6 +13,7 @@ import {
   MEDIA_TYPE_VIDEO,
   MEDIA_TYPE_VOICE,
   parseQQMsgElements,
+  resolveGroupSenderName,
 } from "../src/qq/schema.ts";
 import { computeFileHashes, detectMediaFileType } from "../src/qq/upload.ts";
 
@@ -45,6 +47,54 @@ describe("parseQQMsgElements", () => {
     expect(parsed.recentMessages[1]?.attachments[0]?.contentType).toBe(
       "image/png",
     );
+  });
+});
+
+describe("group sender nickname prefix", () => {
+  test("prefers member_nickname over username", () => {
+    expect(
+      resolveGroupSenderName({ member_nickname: "群名片", username: "QQ昵称" }),
+    ).toBe("群名片");
+    expect(resolveGroupSenderName({ username: "QQ昵称" })).toBe("QQ昵称");
+    expect(resolveGroupSenderName({})).toBeNull();
+  });
+
+  test("prefixes group text messages but preserves C2C and native slash commands", () => {
+    expect(
+      formatPromptMessageText(
+        { chatType: "group", senderId: "2179DCA8FC7F", senderName: "Kid" },
+        "帮我看下这段代码",
+      ),
+    ).toBe("[Kid]: 帮我看下这段代码");
+
+    expect(
+      formatPromptMessageText(
+        { chatType: "group", senderId: "2179DCA8FC7F", senderName: null },
+        "你好",
+      ),
+    ).toBe("[2179DCA8]: 你好");
+
+    expect(
+      formatPromptMessageText(
+        { chatType: "group", senderId: "2179DCA8FC7F", senderName: "Kid" },
+        "/skill:commit fix typo",
+      ),
+    ).toBe("/skill:commit fix typo");
+
+    expect(
+      formatPromptMessageText(
+        { chatType: "group", senderId: "2179DCA8FC7F", senderName: "Kid" },
+        "",
+        true,
+      ),
+    ).toBe("[Kid] 发送了以下附件：");
+
+    expect(
+      formatPromptMessageText(
+        { chatType: "c2c", senderId: "2179DCA8FC7F", senderName: "Kid" },
+        "私聊不加前缀",
+      ),
+    ).toBe("私聊不加前缀");
   });
 });
 

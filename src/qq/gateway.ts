@@ -30,6 +30,7 @@ import {
   parseQQMsgElements,
   QQGatewayError,
   ReadyDataSchema,
+  resolveGroupSenderName,
   stripLeadingAtMention,
 } from "./schema.ts";
 
@@ -179,6 +180,7 @@ export class QQGateway extends Context.Service<
               chatKey: makeChatKey("c2c", msg.author.user_openid),
               targetId: msg.author.user_openid,
               senderId: msg.author.user_openid,
+              senderName: null,
               msgId: msg.id,
               content,
               timestamp: msg.timestamp ?? "",
@@ -221,6 +223,7 @@ export class QQGateway extends Context.Service<
               chatKey: makeChatKey("group", msg.group_openid),
               targetId: msg.group_openid,
               senderId: msg.author.member_openid,
+              senderName: resolveGroupSenderName(msg.author),
               msgId: msg.id,
               content,
               timestamp: msg.timestamp ?? "",

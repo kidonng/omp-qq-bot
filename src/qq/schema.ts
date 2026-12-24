@@ -172,6 +172,8 @@ export const GroupAtMessageEventSchema = Schema.Struct({
   msg_elements: Schema.optional(Schema.Array(QQMsgElementSchema)),
   author: Schema.Struct({
     member_openid: Schema.NonEmptyString,
+    member_nickname: Schema.optional(Schema.String),
+    username: Schema.optional(Schema.String),
   }),
 });
 
@@ -198,6 +200,7 @@ export interface InboundMessage {
   readonly chatKey: string;
   readonly targetId: string;
   readonly senderId: string;
+  readonly senderName: string | null;
   readonly msgId: string;
   readonly content: string;
   readonly timestamp: string;
@@ -205,6 +208,21 @@ export interface InboundMessage {
   readonly quoted: QuotedContext | null;
   readonly recentMessages: ReadonlyArray<RecentContextMessage>;
 }
+
+export const resolveGroupSenderName = (author: {
+  readonly member_nickname?: string;
+  readonly username?: string;
+}): string | null => {
+  const nick = (author.member_nickname ?? "").trim();
+  if (nick.length > 0) {
+    return nick;
+  }
+  const username = (author.username ?? "").trim();
+  if (username.length > 0) {
+    return username;
+  }
+  return null;
+};
 
 export const makeChatKey = (chatType: ChatType, targetId: string): string =>
   `${chatType}:${targetId}`;

@@ -22,6 +22,7 @@ import { AppConfig } from "../config.ts";
 import { type Binding, BridgeStore, type ChatType } from "../db/store.ts";
 import {
   formatBytes,
+  formatPromptMessageText,
   InboundMediaService,
   isSafeRemoteUrl,
   sanitizeFileName,
@@ -1485,8 +1486,9 @@ export class WorkerManager extends Context.Service<
                 msg.attachments.length === 0 &&
                 msg.quoted === null
               ) {
+                const steerText = formatPromptMessageText(msg, parsed.text);
                 const steerRes = yield* state.runtime.client
-                  .prompt(parsed.text, { streamingBehavior: "steer" })
+                  .prompt(steerText, { streamingBehavior: "steer" })
                   .pipe(Effect.result);
                 if (Result.isSuccess(steerRes)) {
                   yield* Effect.logInfo(

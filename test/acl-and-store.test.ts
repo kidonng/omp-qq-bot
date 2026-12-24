@@ -27,6 +27,7 @@ const makeMsg = (overrides: Partial<InboundMessage>): InboundMessage => ({
   chatKey: "c2c:user-1",
   targetId: "user-1",
   senderId: "user-1",
+  senderName: null,
   msgId: "msg-1",
   content: "hello",
   timestamp: "",
