@@ -11,6 +11,7 @@ Bridge service connecting [OMP](https://omp.sh) (`omp --mode rpc`) to the offici
   - Use `Schema` (`Schema.Class`, `Schema.TaggedError`, `Schema.decodeUnknownEffect`) for boundary validation and domain models.
   - Use `Predicate` (`Predicate.isObject`, `Predicate.isString`, etc.) instead of hand-written type guards.
   - Use `DateTime` instead of `Date` / `Date.now`.
+  - Use Effect's `FileSystem` and `Path` services (provided by `BunServices.layer`) instead of `node:fs` / `node:path` / `node:os`.
   - Use `Effect.result` / `Result` (not `Effect.either`) and `Effect.timeoutOrElse({ duration, orElse })`.
 - **Commits**: Use Linux Kernel commit message style (`scope: Short imperative summary` + `### Problem` / `### Solution` / `### References`). Avoid Conventional Commits.
 
@@ -51,7 +52,8 @@ Bridge service connecting [OMP](https://omp.sh) (`omp --mode rpc`) to the offici
 ## Development & Verification
 
 ```bash
-bun run typecheck   # TypeScript type check (tsc --noEmit)
+bun run typecheck   # TypeScript type check (bun check)
+bun run lint        # Linter (bun lint --no-script)
 bun test            # Unit + real OMP RPC integration tests
 bun run start       # Start bridge using .env
 bun run dev         # Start bridge with file watch

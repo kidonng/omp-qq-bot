@@ -1,3 +1,4 @@
+import { BunServices } from "@effect/platform-bun"
 import { describe, expect, test } from "bun:test"
 import { Effect, Layer, Option, Redacted } from "effect"
 import { isAuthorizedMessage } from "../src/bridge/router.ts"
@@ -71,7 +72,10 @@ describe("isAuthorizedMessage", () => {
 })
 
 describe("BridgeStore (SQLite)", () => {
-  const testLayer = BridgeStore.layer.pipe(Layer.provide(makeSqliteLayer(":memory:")))
+  const testLayer = BridgeStore.layer.pipe(
+    Layer.provide(makeSqliteLayer(":memory:")),
+    Layer.provide(BunServices.layer)
+  )
 
   test("persists bindings, dedup messages, and outbox lifecycle", async () => {
     await Effect.runPromise(

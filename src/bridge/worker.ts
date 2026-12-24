@@ -1,12 +1,15 @@
 import {
+  Config,
   Context,
   DateTime,
   Duration,
   Effect,
   Exit,
   Fiber,
+  FileSystem,
   Layer,
   Option,
+  Path,
   Predicate,
   PubSub,
   Queue,
@@ -15,8 +18,6 @@ import {
   Scope
 } from "effect"
 import { ChildProcessSpawner } from "effect/process"
-import * as Fs from "node:fs"
-import * as Path from "node:path"
 import { AppConfig } from "../config.ts"
 import { type Binding, BridgeStore, type ChatType } from "../db/store.ts"
 import { type OmpClientHandle, spawnOmpClient } from "../omp/client.ts"
@@ -74,25 +75,27 @@ const sanitizeWorkspaceName = (raw: string): string => {
 }
 
 const resolveWorkspacePath = (
+  path: Path.Path,
+  homeDir: Option.Option<string>,
   workspaceRoot: string,
   target: string | null,
   fallbackDir: string | null,
   chatKey: string
 ): string => {
   if (target !== null) {
-    if (Path.isAbsolute(target)) {
-      return Path.resolve(target)
+    if (path.isAbsolute(target)) {
+      return path.resolve(target)
     }
     if (target.startsWith("~/")) {
-      const home = process.env.HOME ?? workspaceRoot
-      return Path.resolve(Path.join(home, target.slice(2)))
+      const home = Option.getOrElse(homeDir, () => workspaceRoot)
+      return path.resolve(path.join(home, target.slice(2)))
     }
-    return Path.resolve(workspaceRoot, sanitizeWorkspaceName(target))
+    return path.resolve(workspaceRoot, sanitizeWorkspaceName(target))
   }
   if (fallbackDir !== null) {
     return fallbackDir
   }
-  return Path.resolve(workspaceRoot, sanitizeWorkspaceName(chatKey))
+  return path.resolve(workspaceRoot, sanitizeWorkspaceName(chatKey))
 }
 
 export class WorkerManager extends Context.Service<WorkerManager, {
@@ -106,6 +109,11 @@ export class WorkerManager extends Context.Service<WorkerManager, {
       const store = yield* BridgeStore
       const delivery = yield* DeliveryService
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const homeDir = yield* Config.option(Config.String("HOME")).pipe(
+        Effect.orElseSucceed(() => Option.none<string>())
+      )
       const managerScope = yield* Effect.scope
 
       const workers = new Map<string, {
@@ -191,14 +199,14 @@ export class WorkerManager extends Context.Service<WorkerManager, {
 
         yield* ensureRuntimeCapacity(state.chatKey)
 
-        yield* Effect.try({
-          try: () => Fs.mkdirSync(cwd, { recursive: true }),
-          catch: (cause) =>
+        yield* fs.makeDirectory(cwd, { recursive: true }).pipe(
+          Effect.mapError((cause) =>
             new OmpRpcError({
               message: `无法创建工作目录 ${cwd}: ${String(cause)}`,
               cause
             })
-        })
+          )
+        )
 
         const scope = yield* Scope.make()
         const clientResult = yield* spawnOmpClient({
@@ -277,6 +285,8 @@ export class WorkerManager extends Context.Service<WorkerManager, {
         const cwd = isOpen
           ? state.binding!.workspace_dir
           : resolveWorkspacePath(
+              path,
+              homeDir,
               config.storage.workspaceRoot,
               null,
               state.binding?.workspace_dir ?? null,
@@ -414,7 +424,7 @@ export class WorkerManager extends Context.Service<WorkerManager, {
             return
           }
 
-          let finalStatus: "completed" | "aborted" | "error" = "completed"
+          let finalStatus: "completed" | "aborted" | "error"
           let resultErrorMsg: string | null = null
           let processDied = false
 
@@ -607,6 +617,8 @@ export class WorkerManager extends Context.Service<WorkerManager, {
             }
 
             const targetDir = resolveWorkspacePath(
+              path,
+              homeDir,
               config.storage.workspaceRoot,
               parsed.target,
               state.binding?.workspace_dir ?? null,
@@ -665,7 +677,7 @@ export class WorkerManager extends Context.Service<WorkerManager, {
             }
 
             const cwd = state.binding?.workspace_dir ??
-              resolveWorkspacePath(config.storage.workspaceRoot, null, null, state.chatKey)
+              resolveWorkspacePath(path, homeDir, config.storage.workspaceRoot, null, null, state.chatKey)
 
             const runtimeRes = yield* attachRuntime(state, cwd, null).pipe(Effect.result)
             if (Result.isFailure(runtimeRes)) {

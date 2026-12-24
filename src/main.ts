@@ -11,8 +11,10 @@ import { QQAuth } from "./qq/auth.ts"
 import { QQGateway } from "./qq/gateway.ts"
 import { QQRest } from "./qq/rest.ts"
 
+const ConfigLive = AppConfig.layer.pipe(Layer.provide(BunServices.layer))
+
 const BaseLive = Layer.mergeAll(
-  AppConfig.layer,
+  ConfigLive,
   BunServices.layer,
   FetchHttpClient.layer
 )

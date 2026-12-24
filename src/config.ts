@@ -1,5 +1,4 @@
-import { Config, Context, Duration, Effect, Layer, Option, Redacted } from "effect"
-import * as Path from "node:path"
+import { Config, Context, Duration, Effect, Layer, Option, Path, Redacted } from "effect"
 
 export interface AppConfigShape {
   readonly qq: {
@@ -87,6 +86,7 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()("omp
   static readonly layer = Layer.effect(
     AppConfig,
     Effect.gen(function*() {
+      const path = yield* Path.Path
       const appId = (yield* Config.String("QQ_APP_ID")).trim()
       const clientSecret = yield* Config.Redacted("QQ_CLIENT_SECRET")
       const allowedUsersRaw = yield* Config.String("QQ_ALLOWED_USERS").pipe(Config.withDefault(""))
@@ -123,8 +123,8 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()("omp
       )
       const idleTimeoutSeconds = yield* Config.Int("IDLE_TIMEOUT_SECONDS").pipe(Config.withDefault(1800))
 
-      const dataDir = Path.resolve(dataDirRaw)
-      const workspaceRoot = Path.resolve(workspaceRootRaw)
+      const dataDir = path.resolve(dataDirRaw)
+      const workspaceRoot = path.resolve(workspaceRootRaw)
 
       return AppConfig.of({
         qq: {
@@ -146,7 +146,7 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()("omp
         },
         storage: {
           dataDir,
-          dbPath: Path.join(dataDir, "omp-qq-bot.db"),
+          dbPath: path.join(dataDir, "omp-qq-bot.db"),
           workspaceRoot
         },
         worker: {

@@ -1,8 +1,6 @@
 import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-bun"
-import { Effect, Layer } from "effect"
+import { Effect, FileSystem, Layer, Path } from "effect"
 import { SqlClient } from "effect/sql"
-import * as Fs from "node:fs"
-import * as Path from "node:path"
 import { AppConfig } from "../config.ts"
 
 const migrations = SqliteMigrator.fromRecord({
@@ -62,9 +60,9 @@ export const makeSqliteLayer = (filename: string) => {
   const clientLayer = Layer.unwrap(
     Effect.gen(function*() {
       if (filename !== ":memory:") {
-        yield* Effect.sync(() => {
-          Fs.mkdirSync(Path.dirname(filename), { recursive: true })
-        })
+        const fs = yield* FileSystem.FileSystem
+        const path = yield* Path.Path
+        yield* fs.makeDirectory(path.dirname(filename), { recursive: true })
       }
       return SqliteClient.layer({ filename })
     })

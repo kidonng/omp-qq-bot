@@ -1,4 +1,4 @@
-import { Context, DateTime, Effect, Layer, Redacted, Schema, SynchronizedRef } from "effect"
+import { Context, DateTime, Effect, Layer, Redacted, SynchronizedRef } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { AppConfig } from "../config.ts"
 import { QQ_TOKEN_URL, QQAuthError, TokenResponseSchema } from "./schema.ts"

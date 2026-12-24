@@ -5,7 +5,8 @@
   "scripts": {
     "start": "bun run src/main.ts",
     "dev": "bun --watch run src/main.ts",
-    "typecheck": "bunx tsc --noEmit",
+    "typecheck": "bun check",
+    "lint": "bun lint --no-script",
     "test": "bun test"
   },
   "devDependencies": {
