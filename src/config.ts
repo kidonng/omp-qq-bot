@@ -10,6 +10,8 @@ export interface AppConfigShape {
     readonly allowedGroupMembers: ReadonlySet<string>
     readonly markdownSupport: boolean
     readonly c2cTyping: boolean
+    readonly c2cInterimLimit: number
+    readonly groupInterimLimit: number
   }
   readonly omp: {
     readonly binary: string
@@ -92,6 +94,14 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()("omp
       const allowedGroupMembersRaw = yield* Config.String("QQ_ALLOWED_GROUP_MEMBERS").pipe(Config.withDefault(""))
       const markdownSupport = yield* Config.Boolean("QQ_MARKDOWN_SUPPORT").pipe(Config.withDefault(true))
       const c2cTyping = yield* Config.Boolean("QQ_C2C_TYPING").pipe(Config.withDefault(true))
+      const c2cInterimLimit = Math.max(
+        0,
+        yield* Config.Int("QQ_C2C_INTERIM_LIMIT").pipe(Config.withDefault(2))
+      )
+      const groupInterimLimit = Math.max(
+        0,
+        yield* Config.Int("QQ_GROUP_INTERIM_LIMIT").pipe(Config.withDefault(10))
+      )
 
       const binary = (yield* Config.String("OMP_BINARY").pipe(Config.withDefault("omp"))).trim()
       const profileRaw = (yield* Config.String("OMP_PROFILE").pipe(Config.withDefault(""))).trim()
@@ -124,7 +134,9 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()("omp
           allowedGroups: parseCsvSet(allowedGroupsRaw),
           allowedGroupMembers: parseCsvSet(allowedGroupMembersRaw),
           markdownSupport,
-          c2cTyping
+          c2cTyping,
+          c2cInterimLimit,
+          groupInterimLimit
         },
         omp: {
           binary,

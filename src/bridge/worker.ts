@@ -325,43 +325,77 @@ export class WorkerManager extends Context.Service<WorkerManager, {
         const requestId = ack.requestId
 
         const turnBody = Effect.gen(function*() {
-          const assistantSegments: Array<string> = []
+          const interimLimit = state.chatType === "c2c"
+            ? config.qq.c2cInterimLimit
+            : config.qq.groupInterimLimit
           const commandOutputs: Array<string> = []
           let accumulatedChars = 0
+          let interimSentCount = 0
+          let pendingFinalText: string | null = null
           let lastStopReason: string | null = null
           let lastErrorMessage: string | null = null
 
-          const pushSegment = (target: Array<string>, text: string): void => {
+          const clipText = (text: string): string => {
             const trimmed = text.trim()
             if (trimmed.length === 0 || accumulatedChars >= MAX_ACCUMULATED_TEXT_CHARS) {
-              return
+              return ""
             }
             const remaining = MAX_ACCUMULATED_TEXT_CHARS - accumulatedChars
             const piece = trimmed.length > remaining ? trimmed.slice(0, remaining) : trimmed
-            target.push(piece)
             accumulatedChars += piece.length
+            return piece
           }
 
-          const handleEvent = (frame: OmpEventFrame): void => {
-            if (frame.type === "message_end") {
-              const extracted = extractAssistantMessage(frame.message)
-              if (extracted !== null) {
-                if (extracted.text.trim().length > 0) {
-                  pushSegment(assistantSegments, extracted.text)
+          const emitInterim = (text: string): Effect.Effect<void> => {
+            if (text.length === 0 || interimSentCount >= interimLimit) {
+              return Effect.void
+            }
+            interimSentCount += 1
+            return reply(state, turn.replyToMsgId, text)
+          }
+
+          const handleEvent = (frame: OmpEventFrame): Effect.Effect<void> =>
+            Effect.gen(function*() {
+              if (frame.type === "message_end") {
+                const extracted = extractAssistantMessage(frame.message)
+                if (extracted !== null) {
+                  if (extracted.stopReason !== null) {
+                    lastStopReason = extracted.stopReason
+                  }
+                  if (extracted.errorMessage !== null) {
+                    lastErrorMessage = extracted.errorMessage
+                  }
+                  const piece = clipText(extracted.text)
+                  if (piece.length > 0) {
+                    if (extracted.isInterim) {
+                      if (pendingFinalText !== null) {
+                        yield* emitInterim(pendingFinalText)
+                        pendingFinalText = null
+                      }
+                      yield* emitInterim(piece)
+                    } else {
+                      if (pendingFinalText !== null) {
+                        yield* emitInterim(pendingFinalText)
+                      }
+                      pendingFinalText = piece
+                    }
+                  }
                 }
-                if (extracted.stopReason !== null) {
-                  lastStopReason = extracted.stopReason
-                }
-                if (extracted.errorMessage !== null) {
-                  lastErrorMessage = extracted.errorMessage
+                return
+              }
+              if (frame.type === "tool_execution_start" && pendingFinalText !== null) {
+                const toFlush = pendingFinalText
+                pendingFinalText = null
+                yield* emitInterim(toFlush)
+                return
+              }
+              if (frame.type === "command_output" && Predicate.isString(frame.text)) {
+                const piece = clipText(frame.text)
+                if (piece.length > 0) {
+                  commandOutputs.push(piece)
                 }
               }
-              return
-            }
-            if (frame.type === "command_output" && Predicate.isString(frame.text)) {
-              pushSegment(commandOutputs, frame.text)
-            }
-          }
+            })
 
           if (!ack.agentInvoked) {
             // Local synchronous slash command: briefly drain any command_output already emitted.
@@ -373,7 +407,7 @@ export class WorkerManager extends Context.Service<WorkerManager, {
               if (Option.isNone(nextOpt)) {
                 break
               }
-              handleEvent(nextOpt.value)
+              yield* handleEvent(nextOpt.value)
             }
             const outputText = commandOutputs.join("\n\n") || "✅ 命令已执行。"
             yield* reply(state, turn.replyToMsgId, outputText)
@@ -409,7 +443,7 @@ export class WorkerManager extends Context.Service<WorkerManager, {
               continue
             }
 
-            handleEvent(frame)
+            yield* handleEvent(frame)
           }
 
           if (processDied) {
@@ -419,9 +453,7 @@ export class WorkerManager extends Context.Service<WorkerManager, {
             yield* syncBindingFromRuntime(state, runtime, false).pipe(Effect.ignore)
           }
 
-          const bodyText = assistantSegments.length > 0
-            ? assistantSegments.join("\n\n")
-            : commandOutputs.join("\n\n")
+          const bodyText = pendingFinalText ?? commandOutputs.join("\n\n")
 
           if (finalStatus === "aborted" || state.activeTurn?.aborted) {
             const msg = bodyText.length > 0
@@ -434,8 +466,10 @@ export class WorkerManager extends Context.Service<WorkerManager, {
               ? `${bodyText}\n\n---\n❌ 执行出错：${detail}`
               : `❌ 执行出错：${detail}`
             yield* reply(state, turn.replyToMsgId, msg)
-          } else {
-            yield* reply(state, turn.replyToMsgId, bodyText || "✅ 任务已完成（无文本输出）。")
+          } else if (bodyText.length > 0) {
+            yield* reply(state, turn.replyToMsgId, bodyText)
+          } else if (interimSentCount === 0) {
+            yield* reply(state, turn.replyToMsgId, "✅ 任务已完成（无文本输出）。")
           }
         }).pipe(
           Effect.catchCause((cause) =>

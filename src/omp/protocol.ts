@@ -106,6 +106,7 @@ export interface ExtractedAssistantMessage {
   readonly text: string
   readonly stopReason: string | null
   readonly errorMessage: string | null
+  readonly isInterim: boolean
 }
 
 /**
@@ -122,6 +123,7 @@ export const extractAssistantMessage = (message: unknown): ExtractedAssistantMes
   }
 
   let text = ""
+  let hasToolCalls = false
   const content = obj.content
   if (Predicate.isString(content)) {
     text = content
@@ -132,6 +134,8 @@ export const extractAssistantMessage = (message: unknown): ExtractedAssistantMes
         const b = block as Record<string, unknown>
         if (b.type === "text" && Predicate.isString(b.text)) {
           parts.push(b.text)
+        } else if (b.type === "toolCall" || b.type === "tool_use") {
+          hasToolCalls = true
         }
       }
     }
@@ -145,9 +149,13 @@ export const extractAssistantMessage = (message: unknown): ExtractedAssistantMes
       ? obj.errorClassificationMessage
       : null
 
+  const isInterim =
+    hasToolCalls || stopReason === "toolUse" || stopReason === "tool_use"
+
   return {
     text,
     stopReason,
-    errorMessage
+    errorMessage,
+    isInterim
   }
 }

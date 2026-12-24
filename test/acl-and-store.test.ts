@@ -14,6 +14,8 @@ const makeQQConfig = (overrides: Partial<AppConfigShape["qq"]> = {}): AppConfigS
   allowedGroupMembers: new Set(),
   markdownSupport: true,
   c2cTyping: true,
+  c2cInterimLimit: 2,
+  groupInterimLimit: 10,
   ...overrides
 })
 
