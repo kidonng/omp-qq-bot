@@ -3,7 +3,9 @@ import {
   DateTime,
   Duration,
   Effect,
+  FileSystem,
   Layer,
+  Path,
   Queue,
   Ref,
   Result,
@@ -11,11 +13,21 @@ import {
 import { AppConfig } from "../config.ts";
 import {
   BridgeStore,
+  type ChatType,
   type EnqueueOutboxInput,
   type OutboxItem,
 } from "../db/store.ts";
 import { QQRest } from "../qq/rest.ts";
-import type { QQApiError, QQAuthError } from "../qq/schema.ts";
+import {
+  type QQApiError,
+  type QQAuthError,
+  QQUploadError,
+} from "../qq/schema.ts";
+import {
+  detectMediaFileType,
+  type MediaKind,
+  QQUploader,
+} from "../qq/upload.ts";
 import { chunkMarkdown } from "./chunker.ts";
 
 const MAX_DELIVERY_ATTEMPTS = 5;
@@ -31,10 +43,48 @@ const hasPassiveFallbackCode = (err: QQApiError): boolean =>
   (err.qqCode !== null && PASSIVE_FALLBACK_CODES.has(err.qqCode)) ||
   (err.errCode !== null && PASSIVE_FALLBACK_CODES.has(err.errCode));
 
+const isHttpUrl = (source: string): boolean => {
+  try {
+    const parsed = new URL(source);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+};
+
+const toMediaKind = (raw: string | null): MediaKind => {
+  if (
+    raw === "image" ||
+    raw === "file" ||
+    raw === "video" ||
+    raw === "voice" ||
+    raw === "auto"
+  ) {
+    return raw;
+  }
+  return "auto";
+};
+
+export interface SendMediaSyncParams {
+  readonly chatType: ChatType;
+  readonly targetId: string;
+  readonly replyToMsgId: string | null;
+  readonly source: string;
+  readonly isUrl: boolean;
+  readonly mediaKind: MediaKind;
+  readonly fileName: string;
+  readonly fileSize: number;
+  readonly caption: string | null;
+}
+
 export class DeliveryService extends Context.Service<
   DeliveryService,
   {
+    readonly outboxMediaRootDir: string;
     enqueue(input: EnqueueOutboxInput): Effect.Effect<number>;
+    sendMediaSync(
+      params: SendMediaSyncParams,
+    ): Effect.Effect<void, QQUploadError | QQApiError | QQAuthError>;
     sendC2CTyping(
       userOpenId: string,
       replyToMsgId: string,
@@ -48,6 +98,15 @@ export class DeliveryService extends Context.Service<
       const config = yield* AppConfig;
       const store = yield* BridgeStore;
       const rest = yield* QQRest;
+      const uploader = yield* QQUploader;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+
+      const outboxMediaRootDir = path.join(
+        config.storage.dataDir,
+        "attachments",
+        "outbox",
+      );
 
       const wakeupQueue = yield* Queue.sliding<void>(1);
       const msgSeqRef = yield* Ref.make<Map<string, number>>(new Map());
@@ -111,51 +170,46 @@ export class DeliveryService extends Context.Service<
         },
       );
 
-      const sendSingleChunk = Effect.fn("DeliveryService.sendSingleChunk")(
+      const sendTextChunk = Effect.fn("DeliveryService.sendTextChunk")(
         function* (
-          item: OutboxItem,
+          chatType: ChatType,
+          targetId: string,
+          replyToMsgId: string | null,
           chunk: string,
+          label: string,
         ): Effect.fn.Return<void, QQApiError | QQAuthError> {
-          const seqKey = item.reply_to_msg_id ?? item.target_id;
+          const seqKey = replyToMsgId ?? targetId;
           const markdown = config.qq.markdownSupport;
 
-          const attemptSend = (
-            replyToMsgId: string | null,
-            useMarkdown: boolean,
-          ) =>
+          const attemptSend = (msgId: string | null, useMarkdown: boolean) =>
             Effect.gen(function* () {
               const msgSeq = yield* nextMsgSeq(seqKey);
               yield* rest.sendMessage({
-                chatType: item.chat_type,
-                targetId: item.target_id,
+                chatType,
+                targetId,
                 content: chunk,
-                replyToMsgId,
+                replyToMsgId: msgId,
                 msgSeq,
                 markdown: useMarkdown,
               });
             });
 
-          return yield* attemptSend(item.reply_to_msg_id, markdown).pipe(
+          return yield* attemptSend(replyToMsgId, markdown).pipe(
             Effect.catchTag("QQApiError", (err) => {
-              // If passive reply expired or hit count quota, retry once proactively (without msg_id).
-              if (
-                item.reply_to_msg_id !== null &&
-                hasPassiveFallbackCode(err)
-              ) {
+              if (replyToMsgId !== null && hasPassiveFallbackCode(err)) {
                 return Effect.gen(function* () {
                   yield* Effect.logWarning(
-                    `Passive reply failed (code=${err.qqCode ?? err.errCode}) for outbox #${item.id}; retrying without msg_id`,
+                    `Passive reply failed (code=${err.qqCode ?? err.errCode}) for ${label}; retrying without msg_id`,
                   );
                   return yield* attemptSend(null, markdown);
                 });
               }
-              // If Markdown payload was rejected with a non-permanent 400 error, fall back to plain text.
               if (markdown && err.status === 400 && !err.permanent) {
                 return Effect.gen(function* () {
                   yield* Effect.logWarning(
-                    `Markdown send rejected for outbox #${item.id} (${err.message}); falling back to plain text`,
+                    `Markdown send rejected for ${label} (${err.message}); falling back to plain text`,
                   );
-                  return yield* attemptSend(item.reply_to_msg_id, false);
+                  return yield* attemptSend(replyToMsgId, false);
                 });
               }
               return Effect.fail(err);
@@ -164,9 +218,192 @@ export class DeliveryService extends Context.Service<
         },
       );
 
+      const sendRichMediaWithFallback = Effect.fn(
+        "DeliveryService.sendRichMediaWithFallback",
+      )(function* (
+        chatType: ChatType,
+        targetId: string,
+        replyToMsgId: string | null,
+        fileInfo: string,
+        label: string,
+      ): Effect.fn.Return<void, QQApiError | QQAuthError> {
+        const seqKey = replyToMsgId ?? targetId;
+        const attemptSend = (msgId: string | null) =>
+          Effect.gen(function* () {
+            const msgSeq = yield* nextMsgSeq(seqKey);
+            yield* rest.sendRichMedia({
+              chatType,
+              targetId,
+              fileInfo,
+              replyToMsgId: msgId,
+              msgSeq,
+            });
+          });
+
+        return yield* attemptSend(replyToMsgId).pipe(
+          Effect.catchTag("QQApiError", (err) => {
+            if (replyToMsgId !== null && hasPassiveFallbackCode(err)) {
+              return Effect.gen(function* () {
+                yield* Effect.logWarning(
+                  `Passive media reply failed (code=${err.qqCode ?? err.errCode}) for ${label}; retrying without msg_id`,
+                );
+                return yield* attemptSend(null);
+              });
+            }
+            return Effect.fail(err);
+          }),
+        );
+      });
+
+      const sendMediaSync = Effect.fn("DeliveryService.sendMediaSync")(
+        function* (
+          params: SendMediaSyncParams,
+        ): Effect.fn.Return<void, QQUploadError | QQApiError | QQAuthError> {
+          const fileType = detectMediaFileType(
+            params.fileName || params.source,
+            params.mediaKind,
+          );
+          const fileInfo = params.isUrl
+            ? yield* uploader.uploadUrl({
+                chatType: params.chatType,
+                targetId: params.targetId,
+                url: params.source,
+                fileType,
+                fileName: params.fileName,
+              })
+            : yield* uploader.uploadLocalFile({
+                chatType: params.chatType,
+                targetId: params.targetId,
+                filePath: params.source,
+                fileSize: params.fileSize,
+                fileType,
+                fileName: params.fileName,
+              });
+
+          yield* sendRichMediaWithFallback(
+            params.chatType,
+            params.targetId,
+            params.replyToMsgId,
+            fileInfo,
+            params.fileName,
+          );
+
+          // QQ msg_type=7 ignores the `content` field; deliver any non-empty caption as a text message.
+          const caption = (params.caption ?? "").trim();
+          if (caption.length > 0) {
+            const chunks = chunkMarkdown(caption);
+            for (const chunk of chunks) {
+              yield* sendTextChunk(
+                params.chatType,
+                params.targetId,
+                params.replyToMsgId,
+                chunk,
+                `caption:${params.fileName}`,
+              );
+            }
+          }
+        },
+      );
+
+      const cleanupSnapshotIfOwned = (
+        filePath: string,
+      ): Effect.Effect<void> => {
+        const resolved = path.resolve(filePath);
+        const root = path.resolve(outboxMediaRootDir);
+        if (!resolved.startsWith(`${root}${path.sep}`)) {
+          return Effect.void;
+        }
+        return fs.remove(resolved, { force: true }).pipe(Effect.ignore);
+      };
+
+      const deliverMediaItem = Effect.fn("DeliveryService.deliverMediaItem")(
+        function* (item: OutboxItem) {
+          const mediaPath = item.media_path!;
+          const isUrl = isHttpUrl(mediaPath);
+          const fileName = item.media_name ?? path.basename(mediaPath);
+          let fileSize = 0;
+
+          if (!isUrl) {
+            const statRes = yield* fs.stat(mediaPath).pipe(Effect.result);
+            if (Result.isFailure(statRes)) {
+              yield* store.markOutboxAttemptFailed(
+                item.id,
+                item.attempts + 1,
+                `Outbox snapshot missing: ${mediaPath}`,
+                true,
+              );
+              return;
+            }
+            fileSize = Number(statRes.success.size);
+          }
+
+          const result = yield* sendMediaSync({
+            chatType: item.chat_type,
+            targetId: item.target_id,
+            replyToMsgId: item.reply_to_msg_id,
+            source: mediaPath,
+            isUrl,
+            mediaKind: toMediaKind(item.media_kind),
+            fileName,
+            fileSize,
+            caption: item.content.trim().length > 0 ? item.content : null,
+          }).pipe(Effect.result);
+
+          if (Result.isSuccess(result)) {
+            yield* store.markOutboxSent(item.id);
+            if (!isUrl) {
+              yield* cleanupSnapshotIfOwned(mediaPath);
+            }
+            yield* Effect.logInfo(
+              `Delivered media outbox #${item.id} (${fileName}) to ${item.chat_key}`,
+            );
+            return;
+          }
+
+          const err = result.failure;
+          const nextAttempts = item.attempts + 1;
+          const isPermanent =
+            (err._tag === "QQApiError" && err.permanent) ||
+            (err._tag === "QQUploadError" && !err.retryable);
+          const terminal = isPermanent || nextAttempts >= MAX_DELIVERY_ATTEMPTS;
+
+          yield* store.markOutboxAttemptFailed(
+            item.id,
+            nextAttempts,
+            err.message,
+            terminal,
+          );
+
+          if (terminal) {
+            if (!isUrl) {
+              yield* cleanupSnapshotIfOwned(mediaPath);
+            }
+            yield* Effect.logError(
+              `Media outbox #${item.id} permanently failed for ${item.chat_key}: ${err.message}`,
+            );
+            yield* enqueue({
+              chatKey: item.chat_key,
+              chatType: item.chat_type,
+              targetId: item.target_id,
+              replyToMsgId: item.reply_to_msg_id,
+              content: `❌ 后台文件上传发送失败（${fileName}）：${err.message}`,
+            }).pipe(Effect.ignore);
+          } else {
+            yield* Effect.logWarning(
+              `Media outbox #${item.id} attempt ${nextAttempts}/${MAX_DELIVERY_ATTEMPTS} failed: ${err.message}`,
+            );
+          }
+        },
+      );
+
       const deliverItem = Effect.fn("DeliveryService.deliverItem")(function* (
         item: OutboxItem,
       ) {
+        if (item.media_path !== null && item.media_path.length > 0) {
+          yield* deliverMediaItem(item);
+          return;
+        }
+
         const chunks = chunkMarkdown(item.content);
         if (chunks.length === 0) {
           yield* store.markOutboxSent(item.id);
@@ -175,7 +412,14 @@ export class DeliveryService extends Context.Service<
 
         const result = yield* Effect.forEach(
           chunks,
-          (chunk) => sendSingleChunk(item, chunk),
+          (chunk) =>
+            sendTextChunk(
+              item.chat_type,
+              item.target_id,
+              item.reply_to_msg_id,
+              chunk,
+              `outbox #${item.id}`,
+            ),
           { concurrency: 1 },
         ).pipe(Effect.result);
 
@@ -222,7 +466,6 @@ export class DeliveryService extends Context.Service<
         Effect.gen(function* () {
           const processed = yield* drainPending;
           if (processed > 0) {
-            // Brief pause before checking if retriable items remain.
             yield* Effect.sleep(Duration.millis(250));
             return;
           }
@@ -233,7 +476,9 @@ export class DeliveryService extends Context.Service<
       ).pipe(Effect.withSpan("DeliveryService.run"));
 
       return DeliveryService.of({
+        outboxMediaRootDir,
         enqueue,
+        sendMediaSync,
         sendC2CTyping,
         run,
       });

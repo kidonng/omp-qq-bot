@@ -20,19 +20,22 @@ Bridge service connecting [OMP](https://omp.sh) (`omp --mode rpc`) to the offici
 - `src/config.ts`: Environment-driven configuration (`AppConfig` via Effect `Config`; Bun auto-loads `.env`).
 - `src/db/client.ts`, `src/db/store.ts`: SQLite client (`@effect/sql-sqlite-bun`), migrations, and `BridgeStore` (`bindings`, `seen_messages`, `outbox`).
 - `src/qq/`:
-  - `schema.ts`: QQ Gateway / REST schemas, error code classification, `InboundMessage`.
+  - `schema.ts`: QQ Gateway / REST schemas, error code classification, `InboundMessage`, and `parseQQMsgElements` (quoted messages + recent group context).
   - `auth.ts`: `QQAuth` single-flight `AccessToken` manager (refreshes 60s before expiry).
-  - `rest.ts`: `QQRest` client (`/gateway`, C2C/Group message send, C2C `input_notify`).
+  - `rest.ts`: `QQRest` client (`/gateway`, C2C/Group text & RichMedia `msg_type=7`, C2C `input_notify`).
+  - `upload.ts`: `QQUploader` local chunked upload to Tencent COS (`upload_prepare` → COS `PUT` → `upload_part_finish` → `/files`) and URL upload.
   - `gateway.ts`: `QQGateway` WebSocket lifecycle (Intent `1 << 25`, Op 10/2/6/1/11/7/9, heartbeat ACK watchdog, reconnect backoff).
+- `src/media/`:
+  - `inbound.ts`: `InboundMediaService` authenticated QQ CDN downloads, SSRF checks, `Bun.Image` off-thread resizing to stay within OMP's 1 MiB stdin frame limit, tiered inline budgets (current > quoted; recent group messages never auto-inlined), and retention cleanup.
 - `src/omp/`:
-  - `protocol.ts`: OMP RPC v2 frame schemas and assistant message extractor.
+  - `protocol.ts`: OMP RPC v2 frame schemas, host tool definitions/frames, and assistant message extractor (including `isInterim` detection).
   - `frame-decoder.ts`: Strict JSONL + protocol v2 `rpc_chunk` reassembler.
-  - `client.ts`: `spawnOmpClient` (`ChildProcessSpawner` + `Effect.acquireRelease`, env denylist filtering, `ready` → `negotiate_protocol(2)` handshake, request ID correlation, graceful stdin EOF shutdown).
+  - `client.ts`: `spawnOmpClient` (`ChildProcessSpawner` + `Effect.acquireRelease`, env denylist filtering, `ready` → `negotiate_protocol(2)` handshake, `prompt` with `images`, `setHostTools` / `sendHostToolResult`, request ID correlation, graceful stdin EOF shutdown).
 - `src/bridge/`:
   - `commands.ts`: Bridge slash command parser (`/new`, `/resume`, `/close`, `/stop`, `/followup`, `/status`, `/model`, `/thinking`, `/compact`, `/help`); unrecognized slash inputs pass through to OMP.
   - `chunker.ts`: Markdown fence-safe message splitter (≤ 4000 chars per QQ message).
-  - `delivery.ts`: Outbox-backed `DeliveryService` with monotonic `msg_seq`, passive-to-proactive fallback, and Markdown-to-plain-text fallback.
-  - `worker.ts`: `WorkerManager` per-chat serialized actors, unbound auto-session creation, live `steer` while running, bounded followup queue, `maxWorkers` eviction, and idle runtime reaping.
+  - `delivery.ts`: Outbox-backed `DeliveryService` (text + background media snapshots) with monotonic `msg_seq`, passive-to-proactive fallback, and Markdown-to-plain-text fallback.
+  - `worker.ts`: `WorkerManager` per-chat serialized actors, unbound auto-session creation, immediate quota-capped interim message delivery, `qq_send_media` host tool with configurable path confinement (`QQ_OUTBOUND_ALLOW_ANY_PATH`) and tiered sync/async upload (`QQ_OUTBOUND_SYNC_MAX_BYTES`), live `steer`, bounded followup queue, `maxWorkers` eviction, and idle runtime reaping.
   - `router.ts`: `BridgeRouter` ACL enforcement (`QQ_ALLOWED_USERS`, `QQ_ALLOWED_GROUPS`, optional `QQ_ALLOWED_GROUP_MEMBERS`) and persistent `msg_id` deduplication.
 - `src/main.ts`: Layer wiring and `BunRuntime.runMain` entrypoint.
 - `test/`: Unit tests and real OMP RPC integration tests.

@@ -10,8 +10,18 @@ export const INTENT_GROUP_AND_C2C = 1 << 25;
 export const MSG_TYPE_TEXT = 0;
 export const MSG_TYPE_MARKDOWN = 2;
 export const MSG_TYPE_INPUT_NOTIFY = 6;
+export const MSG_TYPE_MEDIA = 7;
+
+export const MEDIA_TYPE_IMAGE = 1;
+export const MEDIA_TYPE_VIDEO = 2;
+export const MEDIA_TYPE_VOICE = 3;
+export const MEDIA_TYPE_FILE = 4;
 
 export const QQ_MAX_MESSAGE_LENGTH = 4000;
+export const QQ_UPLOAD_HARD_LIMIT_BYTES = 200 * 1024 * 1024;
+export const QQ_UPLOAD_DAILY_LIMIT_CODE = 40093002;
+export const QQ_UPLOAD_FILE_TOO_LARGE_CODE = 850031;
+export const QQ_UPLOAD_PART_RETRYABLE_CODE = 40093001;
 
 export const PERMANENT_HTTP_STATUS_CODES: ReadonlySet<number> = new Set([
   401, 403, 404,
@@ -66,6 +76,21 @@ export class QQApiError extends Schema.TaggedError<QQApiError>()("QQApiError", {
   permanent: Schema.Boolean,
 }) {}
 
+export class QQUploadError extends Schema.TaggedError<QQUploadError>()(
+  "QQUploadError",
+  {
+    reason: Schema.Literals([
+      "daily_limit",
+      "file_too_large",
+      "invalid_file",
+      "upload_failed",
+    ]),
+    message: Schema.String,
+    retryable: Schema.Boolean,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
 export class QQGatewayError extends Schema.TaggedError<QQGatewayError>()(
   "QQGatewayError",
   {
@@ -104,10 +129,32 @@ export const ReadyDataSchema = Schema.Struct({
   session_id: Schema.NonEmptyString,
 });
 
+export const QQAttachmentSchema = Schema.Struct({
+  content_type: Schema.optional(Schema.String),
+  filename: Schema.optional(Schema.String),
+  size: Schema.optional(Schema.Number),
+  url: Schema.optional(Schema.String),
+  width: Schema.optional(Schema.Number),
+  height: Schema.optional(Schema.Number),
+  asr_refer_text: Schema.optional(Schema.String),
+  voice_wav_url: Schema.optional(Schema.String),
+});
+export type QQAttachment = (typeof QQAttachmentSchema)["Type"];
+
+export const QQMsgElementSchema = Schema.Struct({
+  content: Schema.optional(Schema.String),
+  attachments: Schema.optional(Schema.Array(QQAttachmentSchema)),
+});
+
 export const C2CMessageEventSchema = Schema.Struct({
   id: Schema.NonEmptyString,
   content: Schema.optional(Schema.String),
   timestamp: Schema.optional(Schema.String),
+  attachments: Schema.optional(Schema.Array(QQAttachmentSchema)),
+  message_type: Schema.optional(
+    Schema.Union([Schema.Number, Schema.NumberFromString]),
+  ),
+  msg_elements: Schema.optional(Schema.Array(QQMsgElementSchema)),
   author: Schema.Struct({
     user_openid: Schema.NonEmptyString,
   }),
@@ -118,10 +165,33 @@ export const GroupAtMessageEventSchema = Schema.Struct({
   content: Schema.optional(Schema.String),
   timestamp: Schema.optional(Schema.String),
   group_openid: Schema.NonEmptyString,
+  attachments: Schema.optional(Schema.Array(QQAttachmentSchema)),
+  message_type: Schema.optional(
+    Schema.Union([Schema.Number, Schema.NumberFromString]),
+  ),
+  msg_elements: Schema.optional(Schema.Array(QQMsgElementSchema)),
   author: Schema.Struct({
     member_openid: Schema.NonEmptyString,
   }),
 });
+
+export interface InboundAttachment {
+  readonly url: string;
+  readonly contentType: string;
+  readonly filename: string;
+  readonly size: number | null;
+  readonly asrReferText: string | null;
+}
+
+export interface QuotedContext {
+  readonly text: string;
+  readonly attachments: ReadonlyArray<InboundAttachment>;
+}
+
+export interface RecentContextMessage {
+  readonly text: string;
+  readonly attachments: ReadonlyArray<InboundAttachment>;
+}
 
 export interface InboundMessage {
   readonly chatType: ChatType;
@@ -131,6 +201,9 @@ export interface InboundMessage {
   readonly msgId: string;
   readonly content: string;
   readonly timestamp: string;
+  readonly attachments: ReadonlyArray<InboundAttachment>;
+  readonly quoted: QuotedContext | null;
+  readonly recentMessages: ReadonlyArray<RecentContextMessage>;
 }
 
 export const makeChatKey = (chatType: ChatType, targetId: string): string =>
@@ -141,3 +214,164 @@ export const stripLeadingAtMention = (raw: string): string =>
     .trim()
     .replace(/^@\S+\s*/, "")
     .trim();
+
+export const normalizeAttachment = (
+  att: QQAttachment,
+): InboundAttachment | null => {
+  const rawUrl = (att.url ?? "").trim();
+  if (rawUrl.length === 0) {
+    return null;
+  }
+  const url = rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl;
+  const contentType = (att.content_type ?? "").trim().toLowerCase();
+  const filename = (att.filename ?? "").trim();
+  const asr = (att.asr_refer_text ?? "").trim();
+  return {
+    url,
+    contentType,
+    filename,
+    size: att.size !== undefined && Number.isFinite(att.size) ? att.size : null,
+    asrReferText: asr.length > 0 ? asr : null,
+  };
+};
+
+const INLINE_ATTACHMENT_TAG_RE =
+  /<attachmentType="[^"]*",\s*attachmentIndex=\d+,\s*description="[^"]*">/g;
+const SECTION_HEADER_RE = /(?:^|\n)=== 消息 \d+ ===\n/;
+const ATTACHMENT_LINE_RE =
+  /^\[附件\d+\]\s*类型:(\S+)(?:\s+文件名:(\S+))?.*?\s+URL:(https?:\/\/\S+|\/\/\S+)\s*$/;
+
+const guessMimeFromTypeAndName = (qqKind: string, filename: string): string => {
+  const lowerName = filename.toLowerCase();
+  if (qqKind === "图片") {
+    if (lowerName.endsWith(".png")) return "image/png";
+    if (lowerName.endsWith(".gif")) return "image/gif";
+    if (lowerName.endsWith(".webp")) return "image/webp";
+    return "image/jpeg";
+  }
+  if (qqKind === "视频") return "video/mp4";
+  if (qqKind === "语音") return "audio/silk";
+  return "application/octet-stream";
+};
+
+const parseFormattedSection = (
+  section: string,
+): {
+  readonly isQuote: boolean;
+  readonly text: string;
+  readonly attachments: ReadonlyArray<InboundAttachment>;
+} => {
+  const lines = section.split("\n");
+  let isQuote = false;
+  const textLines: Array<string> = [];
+  const attachments: Array<InboundAttachment> = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed === "[消息类型] 引用消息") {
+      isQuote = true;
+      continue;
+    }
+    const attMatch = ATTACHMENT_LINE_RE.exec(trimmed);
+    if (attMatch) {
+      const qqKind = attMatch[1] ?? "文件";
+      const filename = attMatch[2] ?? "";
+      const rawUrl = attMatch[3] ?? "";
+      if (rawUrl.length > 0) {
+        attachments.push({
+          url: rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl,
+          contentType: guessMimeFromTypeAndName(qqKind, filename),
+          filename,
+          size: null,
+          asrReferText: null,
+        });
+      }
+      continue;
+    }
+    const cleaned = rawLine
+      .replace(/^\[消息内容\]\s*/, "")
+      .replace(INLINE_ATTACHMENT_TAG_RE, "")
+      .trimEnd();
+    textLines.push(cleaned);
+  }
+
+  return {
+    isQuote,
+    text: textLines.join("\n").trim(),
+    attachments,
+  };
+};
+
+export interface ParsedMsgElements {
+  readonly quoted: QuotedContext | null;
+  readonly recentMessages: ReadonlyArray<RecentContextMessage>;
+}
+
+/**
+ * Parses QQ `msg_elements` (emitted on `message_type === 103`), handling both
+ * structured `{ content, attachments }` elements and QQ's multi-message
+ * `=== 消息 N ===` formatted context bundle (quoted message + recent 10 group messages).
+ */
+export const parseQQMsgElements = (
+  messageType: number | undefined,
+  elements: ReadonlyArray<(typeof QQMsgElementSchema)["Type"]> | undefined,
+): ParsedMsgElements => {
+  if (messageType !== 103 || elements === undefined || elements.length === 0) {
+    return { quoted: null, recentMessages: [] };
+  }
+
+  const quotedTexts: Array<string> = [];
+  const quotedAttachments: Array<InboundAttachment> = [];
+  const recentMessages: Array<RecentContextMessage> = [];
+
+  for (const el of elements) {
+    const rawContent = (el.content ?? "").trim();
+    const structuredAttachments = (el.attachments ?? [])
+      .map(normalizeAttachment)
+      .filter((a): a is InboundAttachment => a !== null);
+
+    if (SECTION_HEADER_RE.test(rawContent)) {
+      const sections = rawContent
+        .split(SECTION_HEADER_RE)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      for (const sec of sections) {
+        const parsed = parseFormattedSection(sec);
+        if (parsed.text.length === 0 && parsed.attachments.length === 0) {
+          continue;
+        }
+        if (parsed.isQuote) {
+          if (parsed.text.length > 0) quotedTexts.push(parsed.text);
+          quotedAttachments.push(...parsed.attachments);
+        } else {
+          recentMessages.push({
+            text: parsed.text,
+            attachments: parsed.attachments,
+          });
+        }
+      }
+      if (structuredAttachments.length > 0) {
+        quotedAttachments.push(...structuredAttachments);
+      }
+    } else {
+      if (rawContent.length > 0) {
+        quotedTexts.push(
+          rawContent.replace(INLINE_ATTACHMENT_TAG_RE, "").trim(),
+        );
+      }
+      if (structuredAttachments.length > 0) {
+        quotedAttachments.push(...structuredAttachments);
+      }
+    }
+  }
+
+  const quoted: QuotedContext | null =
+    quotedTexts.length > 0 || quotedAttachments.length > 0
+      ? {
+          text: quotedTexts.join("\n"),
+          attachments: quotedAttachments,
+        }
+      : null;
+
+  return { quoted, recentMessages };
+};

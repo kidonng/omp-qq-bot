@@ -101,6 +101,36 @@ export const OmpSessionStateSchema = Schema.Struct({
 });
 export type OmpSessionState = (typeof OmpSessionStateSchema)["Type"];
 
+export interface OmpImageContent {
+  readonly type: "image";
+  readonly mimeType: string;
+  readonly data: string;
+}
+
+export interface HostToolDefinition {
+  readonly name: string;
+  readonly label: string;
+  readonly description: string;
+  readonly parameters: Readonly<Record<string, unknown>>;
+  readonly loadMode?: "essential" | "discoverable";
+}
+
+export const HostToolCallFrameSchema = Schema.Struct({
+  type: Schema.Literal("host_tool_call"),
+  id: Schema.NonEmptyString,
+  toolCallId: Schema.optional(Schema.String),
+  toolName: Schema.NonEmptyString,
+  arguments: Schema.optional(Schema.Unknown),
+});
+export type HostToolCallFrame = (typeof HostToolCallFrameSchema)["Type"];
+
+export const HostToolCancelFrameSchema = Schema.Struct({
+  type: Schema.Literal("host_tool_cancel"),
+  id: Schema.optional(Schema.String),
+  targetId: Schema.NonEmptyString,
+});
+export type HostToolCancelFrame = (typeof HostToolCancelFrameSchema)["Type"];
+
 export type OmpEventFrame =
   | {
       readonly type: "_process_exit";

@@ -19,7 +19,9 @@ import { RpcFrameDecoder } from "./frame-decoder.ts";
 import {
   DEFAULT_MAX_FRAME_BYTES,
   DEFAULT_MAX_REASSEMBLED_BYTES,
+  type HostToolDefinition,
   type OmpEventFrame,
+  type OmpImageContent,
   OmpRpcError,
   type OmpSessionState,
   OmpSessionStateSchema,
@@ -50,6 +52,11 @@ export interface AvailableModelInfo {
   readonly name?: string;
 }
 
+export interface PromptOptions {
+  readonly streamingBehavior?: "steer" | "followUp";
+  readonly images?: ReadonlyArray<OmpImageContent>;
+}
+
 export interface OmpClientHandle {
   readonly ready: ReadyFrame;
   readonly protocolVersion: number;
@@ -66,8 +73,16 @@ export interface OmpClientHandle {
   ): Effect.Effect<RpcResponse, OmpRpcError>;
   prompt(
     message: string,
-    streamingBehavior?: "steer" | "followUp",
+    options?: PromptOptions,
   ): Effect.Effect<PromptAck, OmpRpcError>;
+  setHostTools(
+    tools: ReadonlyArray<HostToolDefinition>,
+  ): Effect.Effect<ReadonlyArray<string>, OmpRpcError>;
+  sendHostToolResult(
+    id: string,
+    text: string,
+    isError?: boolean,
+  ): Effect.Effect<void, OmpRpcError>;
   abort(): Effect.Effect<void, OmpRpcError>;
   openSession(options: {
     readonly sessionDir?: string;
@@ -465,11 +480,14 @@ export const spawnOmpClient = Effect.fn("OmpClient.spawn")(function* (
 
   const prompt = Effect.fn("OmpClient.prompt")(function* (
     message: string,
-    streamingBehavior?: "steer" | "followUp",
+    options?: PromptOptions,
   ) {
     const params: Record<string, unknown> = { message };
-    if (streamingBehavior !== undefined) {
-      params.streamingBehavior = streamingBehavior;
+    if (options?.streamingBehavior !== undefined) {
+      params.streamingBehavior = options.streamingBehavior;
+    }
+    if (options?.images !== undefined && options.images.length > 0) {
+      params.images = options.images;
     }
     const response = yield* callWithId("prompt", params, Duration.seconds(35));
     const data = Predicate.isObject(response.data)
@@ -481,6 +499,39 @@ export const spawnOmpClient = Effect.fn("OmpClient.spawn")(function* (
       agentInvoked,
     };
   });
+
+  const setHostTools = Effect.fn("OmpClient.setHostTools")(function* (
+    tools: ReadonlyArray<HostToolDefinition>,
+  ) {
+    const response = yield* callWithId(
+      "set_host_tools",
+      { tools },
+      Duration.seconds(15),
+    );
+    const data = Predicate.isObject(response.data)
+      ? (response.data as Record<string, unknown>)
+      : {};
+    const names = Array.isArray(data.toolNames)
+      ? data.toolNames.filter(Predicate.isString)
+      : [];
+    return names;
+  });
+
+  const sendHostToolResult = Effect.fn("OmpClient.sendHostToolResult")(
+    function* (id: string, text: string, isError = false) {
+      const frame: Record<string, unknown> = {
+        type: "host_tool_result",
+        id,
+        result: {
+          content: [{ type: "text", text }],
+        },
+      };
+      if (isError) {
+        frame.isError = true;
+      }
+      yield* writeCommand(frame);
+    },
+  );
 
   const abort = Effect.fn("OmpClient.abort")(function* () {
     yield* callWithId("abort", undefined, Duration.seconds(15));
@@ -647,6 +698,8 @@ export const spawnOmpClient = Effect.fn("OmpClient.spawn")(function* (
     subscribeEvents: PubSub.subscribe(eventPubSub),
     call: callWithId,
     prompt,
+    setHostTools,
+    sendHostToolResult,
     abort,
     openSession,
     newSession,

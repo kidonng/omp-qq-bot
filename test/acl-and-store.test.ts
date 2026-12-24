@@ -30,6 +30,9 @@ const makeMsg = (overrides: Partial<InboundMessage>): InboundMessage => ({
   msgId: "msg-1",
   content: "hello",
   timestamp: "",
+  attachments: [],
+  quoted: null,
+  recentMessages: [],
   ...overrides,
 });
 

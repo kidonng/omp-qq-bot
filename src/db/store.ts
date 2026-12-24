@@ -31,6 +31,9 @@ export class OutboxItem extends Schema.Class<OutboxItem>(
   target_id: Schema.String,
   reply_to_msg_id: Schema.NullOr(Schema.String),
   content: Schema.String,
+  media_path: Schema.NullOr(Schema.String),
+  media_kind: Schema.NullOr(Schema.String),
+  media_name: Schema.NullOr(Schema.String),
   status: OutboxStatus,
   attempts: Schema.Int,
   last_error: Schema.NullOr(Schema.String),
@@ -55,6 +58,9 @@ export interface EnqueueOutboxInput {
   readonly targetId: string;
   readonly replyToMsgId: string | null;
   readonly content: string;
+  readonly mediaPath?: string | null;
+  readonly mediaKind?: string | null;
+  readonly mediaName?: string | null;
 }
 
 const InsertedIdRow = Schema.Struct({
@@ -240,13 +246,16 @@ export class BridgeStore extends Context.Service<
             Effect.gen(function* () {
               yield* sql`
               INSERT INTO outbox (
-                chat_key, chat_type, target_id, reply_to_msg_id, content, status, attempts, created_at
+                chat_key, chat_type, target_id, reply_to_msg_id, content, media_path, media_kind, media_name, status, attempts, created_at
               ) VALUES (
                 ${input.chatKey},
                 ${input.chatType},
                 ${input.targetId},
                 ${input.replyToMsgId},
                 ${input.content},
+                ${input.mediaPath ?? null},
+                ${input.mediaKind ?? null},
+                ${input.mediaName ?? null},
                 'pending',
                 0,
                 ${now}

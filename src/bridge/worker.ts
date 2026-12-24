@@ -20,24 +20,155 @@ import {
 import { ChildProcessSpawner } from "effect/process";
 import { AppConfig } from "../config.ts";
 import { type Binding, BridgeStore, type ChatType } from "../db/store.ts";
+import {
+  formatBytes,
+  InboundMediaService,
+  isSafeRemoteUrl,
+  sanitizeFileName,
+} from "../media/inbound.ts";
 import { type OmpClientHandle, spawnOmpClient } from "../omp/client.ts";
 import {
   extractAssistantMessage,
+  HostToolCallFrameSchema,
+  HostToolCancelFrameSchema,
+  type HostToolDefinition,
   type OmpEventFrame,
   OmpRpcError,
   PromptResultFrameSchema,
 } from "../omp/protocol.ts";
-import type { InboundMessage } from "../qq/schema.ts";
+import {
+  type InboundMessage,
+  QQ_UPLOAD_HARD_LIMIT_BYTES,
+} from "../qq/schema.ts";
+import {
+  detectMediaFileType,
+  type MediaKind,
+  QQUploader,
+} from "../qq/upload.ts";
 import { HELP_TEXT, parseUserInput } from "./commands.ts";
 import { DeliveryService } from "./delivery.ts";
 
 const MAX_ACCUMULATED_TEXT_CHARS = 256 * 1024;
 const decodePromptResult = Schema.decodeUnknownEffect(PromptResultFrameSchema);
+const decodeHostToolCall = Schema.decodeUnknownEffect(HostToolCallFrameSchema);
+const decodeHostToolCancel = Schema.decodeUnknownEffect(
+  HostToolCancelFrameSchema,
+);
+
+const QQ_SEND_MEDIA_TOOL_NAME = "qq_send_media";
+
+const QQ_SEND_MEDIA_TOOL: HostToolDefinition = {
+  name: QQ_SEND_MEDIA_TOOL_NAME,
+  label: "Send QQ Media",
+  description:
+    "Send an image, file, video, or voice attachment to the current QQ chat. Accepts a local file path (relative to the workspace or absolute) or an HTTP(S) URL. Optional caption is delivered as a follow-up text message.",
+  loadMode: "essential",
+  parameters: {
+    type: "object",
+    properties: {
+      path: {
+        type: "string",
+        description:
+          "Local file path (relative to session workspace or absolute) or HTTP(S) URL to send.",
+      },
+      kind: {
+        type: "string",
+        enum: ["auto", "image", "file", "video", "voice"],
+        description:
+          "Media type override. Defaults to 'auto' (inferred from file extension).",
+      },
+      caption: {
+        type: "string",
+        description:
+          "Optional caption text to send alongside the media attachment.",
+      },
+    },
+    required: ["path"],
+    additionalProperties: false,
+  },
+};
+
+export interface ConfinedOutboundFile {
+  readonly realPath: string;
+  readonly size: number;
+  readonly fileName: string;
+}
+
+export const resolveConfinedOutboundPath = Effect.fn(
+  "WorkerManager.resolveConfinedOutboundPath",
+)(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  rawPath: string,
+  workspaceDir: string,
+  allowedRoots: ReadonlyArray<string>,
+  allowAnyPath: boolean,
+): Effect.fn.Return<ConfinedOutboundFile, string> {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    return yield* Effect.fail("文件路径不能为空。");
+  }
+
+  const candidate = path.isAbsolute(trimmed)
+    ? path.resolve(trimmed)
+    : path.resolve(workspaceDir, trimmed);
+
+  const realPathRes = yield* fs.realPath(candidate).pipe(Effect.result);
+  if (Result.isFailure(realPathRes)) {
+    return yield* Effect.fail(`找不到文件或无法访问：${trimmed}`);
+  }
+  const realPath = realPathRes.success;
+
+  if (!allowAnyPath) {
+    let insideAllowed = false;
+    for (const root of allowedRoots) {
+      const realRootRes = yield* fs.realPath(root).pipe(Effect.result);
+      const resolvedRoot = Result.isSuccess(realRootRes)
+        ? realRootRes.success
+        : path.resolve(root);
+      if (
+        realPath === resolvedRoot ||
+        realPath.startsWith(`${resolvedRoot}${path.sep}`)
+      ) {
+        insideAllowed = true;
+        break;
+      }
+    }
+    if (!insideAllowed) {
+      return yield* Effect.fail(
+        `路径安全边界拒绝访问：${trimmed} 不在当前会话工作区或入站附件目录内（如需放开请设置 QQ_OUTBOUND_ALLOW_ANY_PATH=true）。`,
+      );
+    }
+  }
+
+  const statRes = yield* fs.stat(realPath).pipe(Effect.result);
+  if (Result.isFailure(statRes)) {
+    return yield* Effect.fail(`无法读取文件元数据：${trimmed}`);
+  }
+  if (statRes.success.type !== "File") {
+    return yield* Effect.fail(`目标不是普通文件：${trimmed}`);
+  }
+
+  const size = Number(statRes.success.size);
+  if (size <= 0) {
+    return yield* Effect.fail(`文件为空（0 字节）：${trimmed}`);
+  }
+  if (size > QQ_UPLOAD_HARD_LIMIT_BYTES) {
+    return yield* Effect.fail(
+      `文件大小（${formatBytes(size)}）超出 QQ 单文件硬上限（200 MiB）。`,
+    );
+  }
+
+  return {
+    realPath,
+    size,
+    fileName: path.basename(realPath) || "file",
+  };
+});
 
 interface QueuedTurn {
-  readonly text: string;
-  readonly replyToMsgId: string;
-  readonly senderId: string;
+  readonly msg: InboundMessage;
+  readonly textOverride?: string;
 }
 
 interface ActiveTurn {
@@ -98,6 +229,28 @@ const resolveWorkspacePath = (
   return path.resolve(workspaceRoot, sanitizeWorkspaceName(chatKey));
 };
 
+const parseMediaKindArg = (value: unknown): MediaKind => {
+  if (
+    value === "auto" ||
+    value === "image" ||
+    value === "file" ||
+    value === "video" ||
+    value === "voice"
+  ) {
+    return value;
+  }
+  return "auto";
+};
+
+const isHttpUrlString = (value: string): boolean => {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+};
+
 export class WorkerManager extends Context.Service<
   WorkerManager,
   {
@@ -111,6 +264,8 @@ export class WorkerManager extends Context.Service<
       const config = yield* AppConfig;
       const store = yield* BridgeStore;
       const delivery = yield* DeliveryService;
+      const inboundMedia = yield* InboundMediaService;
+      const uploader = yield* QQUploader;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -266,6 +421,16 @@ export class WorkerManager extends Context.Service<
           }
         }
 
+        // Register outbound media host tool for this session.
+        const hostToolRes = yield* client
+          .setHostTools([QQ_SEND_MEDIA_TOOL])
+          .pipe(Effect.result);
+        if (Result.isFailure(hostToolRes)) {
+          yield* Effect.logWarning(
+            `Failed to register ${QQ_SEND_MEDIA_TOOL_NAME} host tool for ${state.chatKey}: ${hostToolRes.failure.message}`,
+          );
+        }
+
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
         const runtime: AttachedRuntime = {
           client,
@@ -344,16 +509,183 @@ export class WorkerManager extends Context.Service<
         },
       );
 
+      const handleSendMediaHostTool = Effect.fn(
+        "WorkerManager.handleSendMediaHostTool",
+      )(function* (
+        state: ChatState,
+        runtime: AttachedRuntime,
+        replyToMsgId: string,
+        rawArgs: unknown,
+      ): Effect.fn.Return<{
+        readonly text: string;
+        readonly isError: boolean;
+      }> {
+        if (!Predicate.isObject(rawArgs)) {
+          return {
+            text: "参数错误：需要对象参数 { path, kind?, caption? }",
+            isError: true,
+          };
+        }
+        const args = rawArgs as Record<string, unknown>;
+        const rawPath = Predicate.isString(args.path) ? args.path.trim() : "";
+        if (rawPath.length === 0) {
+          return { text: "参数错误：缺少非空 path 字段", isError: true };
+        }
+        const mediaKind = parseMediaKindArg(args.kind);
+        const caption = Predicate.isString(args.caption)
+          ? args.caption.trim() || null
+          : null;
+
+        // Branch 1: HTTP(S) URL → synchronous upload & send.
+        if (isHttpUrlString(rawPath)) {
+          if (!isSafeRemoteUrl(rawPath)) {
+            return {
+              text: "安全策略拒绝访问私有或本地网络 URL。",
+              isError: true,
+            };
+          }
+          let urlName = "media";
+          try {
+            urlName = path.basename(new URL(rawPath).pathname) || "media";
+          } catch {
+            // default
+          }
+          const sendRes = yield* delivery
+            .sendMediaSync({
+              chatType: state.chatType,
+              targetId: state.targetId,
+              replyToMsgId,
+              source: rawPath,
+              isUrl: true,
+              mediaKind,
+              fileName: urlName,
+              fileSize: 0,
+              caption,
+            })
+            .pipe(Effect.result);
+
+          if (Result.isFailure(sendRes)) {
+            return {
+              text: `发送媒体 URL 失败：${sendRes.failure.message}`,
+              isError: true,
+            };
+          }
+          return {
+            text: `已成功发送媒体到当前对话（${urlName}）。`,
+            isError: false,
+          };
+        }
+
+        // Branch 2: Local file → enforce path boundary, then tiered sync vs async.
+        const fileRes = yield* resolveConfinedOutboundPath(
+          fs,
+          path,
+          rawPath,
+          runtime.cwd,
+          [runtime.cwd, inboundMedia.inboxRootDir],
+          config.media.outboundAllowAnyPath,
+        ).pipe(Effect.result);
+
+        if (Result.isFailure(fileRes)) {
+          return { text: fileRes.failure, isError: true };
+        }
+
+        const file = fileRes.success;
+        const fileType = detectMediaFileType(file.fileName, mediaKind);
+
+        // Tier A: Small/medium files (<= outboundSyncMaxBytes) upload & send synchronously.
+        if (file.size <= config.media.outboundSyncMaxBytes) {
+          const sendRes = yield* delivery
+            .sendMediaSync({
+              chatType: state.chatType,
+              targetId: state.targetId,
+              replyToMsgId,
+              source: file.realPath,
+              isUrl: false,
+              mediaKind,
+              fileName: file.fileName,
+              fileSize: file.size,
+              caption,
+            })
+            .pipe(Effect.result);
+
+          if (Result.isFailure(sendRes)) {
+            return {
+              text: `发送文件失败（${file.fileName}）：${sendRes.failure.message}`,
+              isError: true,
+            };
+          }
+          return {
+            text: `已成功发送文件 ${file.fileName}（${formatBytes(file.size)}）到当前对话。`,
+            isError: false,
+          };
+        }
+
+        // Tier B: Large files (> outboundSyncMaxBytes) run upload_prepare preflight first
+        // (immediately catching daily quota / size rejections), then snapshot to outbox.
+        const preflightRes = yield* uploader
+          .prepareLocalUpload({
+            chatType: state.chatType,
+            targetId: state.targetId,
+            filePath: file.realPath,
+            fileSize: file.size,
+            fileType,
+            fileName: file.fileName,
+          })
+          .pipe(Effect.result);
+
+        if (Result.isFailure(preflightRes)) {
+          return {
+            text: `大文件上传预检失败（${file.fileName}）：${preflightRes.failure.message}`,
+            isError: true,
+          };
+        }
+
+        const snapshotDir = delivery.outboxMediaRootDir;
+        yield* fs
+          .makeDirectory(snapshotDir, { recursive: true })
+          .pipe(Effect.ignore);
+        const snapshotName = `${DateTime.toEpochMillis(yield* DateTime.now)}_${crypto.randomUUID().slice(0, 8)}_${sanitizeFileName(file.fileName, "file")}`;
+        const snapshotPath = path.join(snapshotDir, snapshotName);
+
+        const copyRes = yield* fs
+          .copyFile(file.realPath, snapshotPath)
+          .pipe(Effect.result);
+        if (Result.isFailure(copyRes)) {
+          return {
+            text: `创建后台上传快照失败：${String(copyRes.failure)}`,
+            isError: true,
+          };
+        }
+
+        yield* delivery.enqueue({
+          chatKey: state.chatKey,
+          chatType: state.chatType,
+          targetId: state.targetId,
+          replyToMsgId,
+          content: caption ?? "",
+          mediaPath: snapshotPath,
+          mediaKind,
+          mediaName: file.fileName,
+        });
+
+        return {
+          text: `文件 ${file.fileName}（${formatBytes(file.size)}）已通过 QQ 上传预检并加入后台分片上传队列，上传完成后将自动发送到当前对话。`,
+          isError: false,
+        };
+      });
+
       const startTurn = Effect.fn("WorkerManager.startTurn")(function* (
         state: ChatState,
         actorQueue: Queue.Queue<ActorMessage>,
         turn: QueuedTurn,
       ) {
+        const replyToMsgId = turn.msg.msgId;
         const runtimeRes = yield* ensureOpenSession(state).pipe(Effect.result);
         if (Result.isFailure(runtimeRes)) {
           yield* reply(
             state,
-            turn.replyToMsgId,
+            replyToMsgId,
             `❌ 无法启动 OMP 会话：${runtimeRes.failure.message}`,
           );
           return;
@@ -361,8 +693,15 @@ export class WorkerManager extends Context.Service<
         const runtime = runtimeRes.success;
 
         if (state.chatType === "c2c") {
-          yield* delivery.sendC2CTyping(state.targetId, turn.replyToMsgId);
+          yield* delivery.sendC2CTyping(state.targetId, replyToMsgId);
         }
+
+        // Download inbound attachments (authenticated QQ CDN) & assemble prompt + inline images.
+        const effectiveMsg: InboundMessage =
+          turn.textOverride !== undefined
+            ? { ...turn.msg, content: turn.textOverride }
+            : turn.msg;
+        const prepared = yield* inboundMedia.prepareForPrompt(effectiveMsg);
 
         // Subscribe to events before sending prompt so early frames are never missed.
         const turnScope = yield* Scope.make();
@@ -371,7 +710,9 @@ export class WorkerManager extends Context.Service<
         );
 
         const ackRes = yield* runtime.client
-          .prompt(turn.text)
+          .prompt(prepared.text, {
+            images: prepared.images.length > 0 ? prepared.images : undefined,
+          })
           .pipe(Effect.result);
         if (Result.isFailure(ackRes)) {
           yield* Scope.close(turnScope, Exit.succeed(undefined)).pipe(
@@ -379,7 +720,7 @@ export class WorkerManager extends Context.Service<
           );
           yield* reply(
             state,
-            turn.replyToMsgId,
+            replyToMsgId,
             `❌ 提交任务失败：${ackRes.failure.message}`,
           );
           return;
@@ -394,6 +735,7 @@ export class WorkerManager extends Context.Service<
               ? config.qq.c2cInterimLimit
               : config.qq.groupInterimLimit;
           const commandOutputs: Array<string> = [];
+          const activeHostTools = new Map<string, Fiber.Fiber<void, never>>();
           let accumulatedChars = 0;
           let interimSentCount = 0;
           let pendingFinalText: string | null = null;
@@ -422,11 +764,76 @@ export class WorkerManager extends Context.Service<
               return Effect.void;
             }
             interimSentCount += 1;
-            return reply(state, turn.replyToMsgId, text);
+            return reply(state, replyToMsgId, text);
           };
 
           const handleEvent = (frame: OmpEventFrame): Effect.Effect<void> =>
             Effect.gen(function* () {
+              if (frame.type === "host_tool_call") {
+                const callOpt = yield* decodeHostToolCall(frame).pipe(
+                  Effect.option,
+                );
+                if (callOpt._tag === "None") {
+                  return;
+                }
+                const call = callOpt.value;
+                const toolFiber = yield* Effect.forkIn(
+                  Effect.gen(function* () {
+                    const outcome =
+                      call.toolName === QQ_SEND_MEDIA_TOOL_NAME
+                        ? yield* handleSendMediaHostTool(
+                            state,
+                            runtime,
+                            replyToMsgId,
+                            call.arguments,
+                          )
+                        : {
+                            text: `Unknown host tool: ${call.toolName}`,
+                            isError: true,
+                          };
+                    yield* runtime.client
+                      .sendHostToolResult(
+                        call.id,
+                        outcome.text,
+                        outcome.isError,
+                      )
+                      .pipe(Effect.ignore);
+                  }).pipe(
+                    Effect.catchCause((cause) =>
+                      runtime.client
+                        .sendHostToolResult(
+                          call.id,
+                          `Host tool execution failed: ${String(cause)}`,
+                          true,
+                        )
+                        .pipe(Effect.ignore),
+                    ),
+                    Effect.ensuring(
+                      Effect.sync(() => {
+                        activeHostTools.delete(call.id);
+                      }),
+                    ),
+                  ),
+                  turnScope,
+                );
+                activeHostTools.set(call.id, toolFiber);
+                return;
+              }
+
+              if (frame.type === "host_tool_cancel") {
+                const cancelOpt = yield* decodeHostToolCancel(frame).pipe(
+                  Effect.option,
+                );
+                if (cancelOpt._tag === "Some") {
+                  const target = activeHostTools.get(cancelOpt.value.targetId);
+                  if (target !== undefined) {
+                    activeHostTools.delete(cancelOpt.value.targetId);
+                    yield* Fiber.interrupt(target).pipe(Effect.ignore);
+                  }
+                }
+                return;
+              }
+
               if (frame.type === "message_end") {
                 const extracted = extractAssistantMessage(frame.message);
                 if (extracted !== null) {
@@ -475,7 +882,6 @@ export class WorkerManager extends Context.Service<
             });
 
           if (!ack.agentInvoked) {
-            // Local synchronous slash command: briefly drain any command_output already emitted.
             yield* Effect.sleep(Duration.millis(80));
             while (true) {
               const nextOpt = yield* PubSub.take(events).pipe(
@@ -487,7 +893,7 @@ export class WorkerManager extends Context.Service<
               yield* handleEvent(nextOpt.value);
             }
             const outputText = commandOutputs.join("\n\n") || "✅ 命令已执行。";
-            yield* reply(state, turn.replyToMsgId, outputText);
+            yield* reply(state, replyToMsgId, outputText);
             return;
           }
 
@@ -545,22 +951,18 @@ export class WorkerManager extends Context.Service<
               bodyText.length > 0
                 ? `${bodyText}\n\n---\n⏹️ 任务已中止。`
                 : "⏹️ 任务已中止。";
-            yield* reply(state, turn.replyToMsgId, msg);
+            yield* reply(state, replyToMsgId, msg);
           } else if (finalStatus === "error" || lastStopReason === "error") {
             const detail = resultErrorMsg ?? lastErrorMessage ?? "未知错误";
             const msg =
               bodyText.length > 0
                 ? `${bodyText}\n\n---\n❌ 执行出错：${detail}`
                 : `❌ 执行出错：${detail}`;
-            yield* reply(state, turn.replyToMsgId, msg);
+            yield* reply(state, replyToMsgId, msg);
           } else if (bodyText.length > 0) {
-            yield* reply(state, turn.replyToMsgId, bodyText);
+            yield* reply(state, replyToMsgId, bodyText);
           } else if (interimSentCount === 0) {
-            yield* reply(
-              state,
-              turn.replyToMsgId,
-              "✅ 任务已完成（无文本输出）。",
-            );
+            yield* reply(state, replyToMsgId, "✅ 任务已完成（无文本输出）。");
           }
         }).pipe(
           Effect.catchCause((cause) =>
@@ -570,7 +972,7 @@ export class WorkerManager extends Context.Service<
               );
               yield* reply(
                 state,
-                turn.replyToMsgId,
+                replyToMsgId,
                 "❌ 执行过程中发生内部错误，请查看服务端日志。",
               );
             }),
@@ -588,7 +990,7 @@ export class WorkerManager extends Context.Service<
         const fiber = yield* Effect.forkDetach(turnBody);
         state.activeTurn = {
           requestId,
-          replyToMsgId: turn.replyToMsgId,
+          replyToMsgId,
           fiber,
           aborted: false,
         };
@@ -616,7 +1018,11 @@ export class WorkerManager extends Context.Service<
         actorQueue: Queue.Queue<ActorMessage>,
         msg: InboundMessage,
       ) {
-        const parsed = parseUserInput(msg.content);
+        // Messages carrying direct attachments are always treated as prompts (never control commands).
+        const parsed =
+          msg.attachments.length > 0
+            ? ({ _tag: "Prompt", text: msg.content } as const)
+            : parseUserInput(msg.content);
 
         switch (parsed._tag) {
           case "Help": {
@@ -738,7 +1144,6 @@ export class WorkerManager extends Context.Service<
               state.chatKey,
             );
 
-            // Always start a fresh session on /new.
             if (state.runtime !== null && state.runtime.cwd === targetDir) {
               const alive = yield* state.runtime.client.isAlive;
               if (alive) {
@@ -1048,9 +1453,8 @@ export class WorkerManager extends Context.Service<
 
           case "Followup": {
             const turn: QueuedTurn = {
-              text: parsed.message,
-              replyToMsgId: msg.msgId,
-              senderId: msg.senderId,
+              msg,
+              textOverride: parsed.message,
             };
             if (state.activeTurn === null) {
               yield* startTurn(state, actorQueue, turn);
@@ -1075,10 +1479,14 @@ export class WorkerManager extends Context.Service<
 
           case "Prompt": {
             if (state.activeTurn !== null) {
-              // Decision A: normal text during an active turn steers the running task.
-              if (state.runtime !== null) {
+              // Messages with direct attachments queue cleanly instead of steering mid-stream.
+              if (
+                state.runtime !== null &&
+                msg.attachments.length === 0 &&
+                msg.quoted === null
+              ) {
                 const steerRes = yield* state.runtime.client
-                  .prompt(parsed.text, "steer")
+                  .prompt(parsed.text, { streamingBehavior: "steer" })
                   .pipe(Effect.result);
                 if (Result.isSuccess(steerRes)) {
                   yield* Effect.logInfo(
@@ -1099,24 +1507,16 @@ export class WorkerManager extends Context.Service<
                 );
                 return;
               }
-              state.pendingQueue.push({
-                text: parsed.text,
-                replyToMsgId: msg.msgId,
-                senderId: msg.senderId,
-              });
+              state.pendingQueue.push({ msg });
               yield* reply(
                 state,
                 msg.msgId,
-                `📥 当前无法实时引导，已排入下一轮队列（第 ${state.pendingQueue.length} 位）。`,
+                `📥 已排入下一轮任务队列（第 ${state.pendingQueue.length} 位）。`,
               );
               return;
             }
 
-            yield* startTurn(state, actorQueue, {
-              text: parsed.text,
-              replyToMsgId: msg.msgId,
-              senderId: msg.senderId,
-            });
+            yield* startTurn(state, actorQueue, { msg });
             return;
           }
         }
@@ -1195,7 +1595,6 @@ export class WorkerManager extends Context.Service<
         },
       );
 
-      // Idle runtime reaper fiber.
       if (Option.isSome(config.worker.idleTimeout)) {
         yield* Effect.forkScoped(
           Effect.forever(
@@ -1209,7 +1608,6 @@ export class WorkerManager extends Context.Service<
         );
       }
 
-      // Gracefully release all OMP processes on shutdown.
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
           for (const entry of workers.values()) {

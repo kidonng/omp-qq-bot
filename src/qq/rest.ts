@@ -7,6 +7,7 @@ import {
   isFinalQQErrorCode,
   MSG_TYPE_INPUT_NOTIFY,
   MSG_TYPE_MARKDOWN,
+  MSG_TYPE_MEDIA,
   MSG_TYPE_TEXT,
   PERMANENT_HTTP_STATUS_CODES,
   QQ_API_BASE,
@@ -37,6 +38,14 @@ export interface SendTypingParams {
   readonly durationSeconds?: number;
 }
 
+export interface SendRichMediaParams {
+  readonly chatType: ChatType;
+  readonly targetId: string;
+  readonly fileInfo: string;
+  readonly replyToMsgId: string | null;
+  readonly msgSeq: number;
+}
+
 const parseOptionalInt = (value: unknown): number | null => {
   if (Predicate.isNumber(value) && Number.isInteger(value)) {
     return value;
@@ -59,8 +68,15 @@ export class QQRest extends Context.Service<
   QQRest,
   {
     readonly getGatewayUrl: Effect.Effect<string, QQAuthError | QQApiError>;
+    postJson(
+      path: string,
+      body: unknown,
+    ): Effect.Effect<unknown, QQAuthError | QQApiError>;
     sendMessage(
       params: SendMessageParams,
+    ): Effect.Effect<SendMessageResult, QQAuthError | QQApiError>;
+    sendRichMedia(
+      params: SendRichMediaParams,
     ): Effect.Effect<SendMessageResult, QQAuthError | QQApiError>;
     sendTyping(
       params: SendTypingParams,
@@ -206,6 +222,40 @@ export class QQRest extends Context.Service<
         };
       });
 
+      const postJson = Effect.fn("QQRest.postJson")(function* (
+        path: string,
+        body: unknown,
+      ) {
+        return yield* executeJson("POST", path, body);
+      });
+
+      const sendRichMedia = Effect.fn("QQRest.sendRichMedia")(function* (
+        params: SendRichMediaParams,
+      ) {
+        const path =
+          params.chatType === "c2c"
+            ? `/v2/users/${params.targetId}/messages`
+            : `/v2/groups/${params.targetId}/messages`;
+
+        const payload: Record<string, unknown> = {
+          msg_type: MSG_TYPE_MEDIA,
+          media: { file_info: params.fileInfo },
+          msg_seq: params.msgSeq,
+        };
+        if (params.replyToMsgId !== null && params.replyToMsgId.length > 0) {
+          payload.msg_id = params.replyToMsgId;
+        }
+
+        const raw = yield* executeJson("POST", path, payload);
+        const decoded = yield* decodeSendMessageResponse(raw).pipe(
+          Effect.orElseSucceed(() => ({ id: undefined })),
+        );
+
+        return {
+          id: decoded.id ?? null,
+        };
+      });
+
       const sendTyping = Effect.fn("QQRest.sendTyping")(function* (
         params: SendTypingParams,
       ) {
@@ -224,7 +274,9 @@ export class QQRest extends Context.Service<
 
       return QQRest.of({
         getGatewayUrl,
+        postJson,
         sendMessage,
+        sendRichMedia,
         sendTyping,
       });
     }),

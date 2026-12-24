@@ -37,6 +37,15 @@ export interface AppConfigShape {
     readonly queueCapacity: number;
     readonly idleTimeout: Option.Option<Duration.Duration>;
   };
+  readonly media: {
+    readonly inboundMaxFileBytes: number;
+    readonly inboundMaxInlineImages: number;
+    readonly inboundMaxInlineBytes: number;
+    readonly inboundSingleImageInlineBytes: number;
+    readonly inboundRetentionDays: number;
+    readonly outboundAllowAnyPath: boolean;
+    readonly outboundSyncMaxBytes: number;
+  };
 }
 
 const parseCsvSet = (raw: string): ReadonlySet<string> =>
@@ -164,6 +173,55 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
         Config.withDefault(1800),
       );
 
+      const inboundMaxFileBytes = Math.max(
+        1024 * 1024,
+        yield* Config.Int("QQ_INBOUND_MAX_FILE_BYTES").pipe(
+          Config.withDefault(20 * 1024 * 1024),
+        ),
+      );
+      const inboundMaxInlineImages = Math.max(
+        0,
+        Math.min(
+          10,
+          yield* Config.Int("QQ_INBOUND_MAX_INLINE_IMAGES").pipe(
+            Config.withDefault(4),
+          ),
+        ),
+      );
+      const inboundMaxInlineBytes = Math.max(
+        64 * 1024,
+        Math.min(
+          700 * 1024,
+          yield* Config.Int("QQ_INBOUND_MAX_INLINE_BYTES").pipe(
+            Config.withDefault(650 * 1024),
+          ),
+        ),
+      );
+      const inboundSingleImageInlineBytes = Math.max(
+        32 * 1024,
+        Math.min(
+          inboundMaxInlineBytes,
+          yield* Config.Int("QQ_INBOUND_SINGLE_IMAGE_INLINE_BYTES").pipe(
+            Config.withDefault(384 * 1024),
+          ),
+        ),
+      );
+      const inboundRetentionDays = Math.max(
+        0,
+        yield* Config.Int("QQ_INBOUND_RETENTION_DAYS").pipe(
+          Config.withDefault(7),
+        ),
+      );
+      const outboundAllowAnyPath = yield* Config.Boolean(
+        "QQ_OUTBOUND_ALLOW_ANY_PATH",
+      ).pipe(Config.withDefault(false));
+      const outboundSyncMaxBytes = Math.max(
+        0,
+        yield* Config.Int("QQ_OUTBOUND_SYNC_MAX_BYTES").pipe(
+          Config.withDefault(10 * 1024 * 1024),
+        ),
+      );
+
       const dataDir = path.resolve(dataDirRaw);
       const workspaceRoot = path.resolve(workspaceRootRaw);
 
@@ -198,6 +256,15 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
             idleTimeoutSeconds > 0
               ? Option.some(Duration.seconds(idleTimeoutSeconds))
               : Option.none(),
+        },
+        media: {
+          inboundMaxFileBytes,
+          inboundMaxInlineImages,
+          inboundMaxInlineBytes,
+          inboundSingleImageInlineBytes,
+          inboundRetentionDays,
+          outboundAllowAnyPath,
+          outboundSyncMaxBytes,
         },
       });
     }),

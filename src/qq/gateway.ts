@@ -21,10 +21,13 @@ import {
   GatewayPayloadSchema,
   GroupAtMessageEventSchema,
   HelloDataSchema,
+  type InboundAttachment,
   type InboundMessage,
   INTENT_GROUP_AND_C2C,
   isSessionInvalidCloseCode,
   makeChatKey,
+  normalizeAttachment,
+  parseQQMsgElements,
   QQGatewayError,
   ReadyDataSchema,
   stripLeadingAtMention,
@@ -157,7 +160,18 @@ export class QQGateway extends Context.Service<
             }
             const msg = decoded.value;
             const content = (msg.content ?? "").trim();
-            if (content.length === 0) {
+            const attachments = (msg.attachments ?? [])
+              .map(normalizeAttachment)
+              .filter((a): a is InboundAttachment => a !== null);
+            const { quoted, recentMessages } = parseQQMsgElements(
+              msg.message_type,
+              msg.msg_elements,
+            );
+            if (
+              content.length === 0 &&
+              attachments.length === 0 &&
+              quoted === null
+            ) {
               return;
             }
             const inboundMsg: InboundMessage = {
@@ -168,6 +182,9 @@ export class QQGateway extends Context.Service<
               msgId: msg.id,
               content,
               timestamp: msg.timestamp ?? "",
+              attachments,
+              quoted,
+              recentMessages,
             };
             yield* Queue.offer(inboundQueue, inboundMsg);
             return;
@@ -185,7 +202,18 @@ export class QQGateway extends Context.Service<
             }
             const msg = decoded.value;
             const content = stripLeadingAtMention(msg.content ?? "");
-            if (content.length === 0) {
+            const attachments = (msg.attachments ?? [])
+              .map(normalizeAttachment)
+              .filter((a): a is InboundAttachment => a !== null);
+            const { quoted, recentMessages } = parseQQMsgElements(
+              msg.message_type,
+              msg.msg_elements,
+            );
+            if (
+              content.length === 0 &&
+              attachments.length === 0 &&
+              quoted === null
+            ) {
               return;
             }
             const inboundMsg: InboundMessage = {
@@ -196,6 +224,9 @@ export class QQGateway extends Context.Service<
               msgId: msg.id,
               content,
               timestamp: msg.timestamp ?? "",
+              attachments,
+              quoted,
+              recentMessages,
             };
             yield* Queue.offer(inboundQueue, inboundMsg);
             return;

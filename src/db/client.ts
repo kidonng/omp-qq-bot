@@ -54,6 +54,12 @@ const migrations = SqliteMigrator.fromRecord({
       ON outbox (status, id)
     `;
   }),
+  "0002_outbox_media": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`ALTER TABLE outbox ADD COLUMN media_path TEXT`;
+    yield* sql`ALTER TABLE outbox ADD COLUMN media_kind TEXT`;
+    yield* sql`ALTER TABLE outbox ADD COLUMN media_name TEXT`;
+  }),
 });
 
 export const makeSqliteLayer = (filename: string) => {
