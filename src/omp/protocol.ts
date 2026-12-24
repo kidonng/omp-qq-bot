@@ -1,23 +1,26 @@
-import { Predicate, Schema } from "effect"
+import { Predicate, Schema } from "effect";
 
-export const DEFAULT_MAX_FRAME_BYTES = 1024 * 1024 // 1 MiB
-export const DEFAULT_MAX_REASSEMBLED_BYTES = 64 * 1024 * 1024 // 64 MiB
+export const DEFAULT_MAX_FRAME_BYTES = 1024 * 1024; // 1 MiB
+export const DEFAULT_MAX_REASSEMBLED_BYTES = 64 * 1024 * 1024; // 64 MiB
 
-export class OmpRpcError extends Schema.TaggedError<OmpRpcError>()("OmpRpcError", {
-  message: Schema.String,
-  command: Schema.optional(Schema.String),
-  code: Schema.optional(Schema.String),
-  cause: Schema.optional(Schema.Defect())
-}) {}
+export class OmpRpcError extends Schema.TaggedError<OmpRpcError>()(
+  "OmpRpcError",
+  {
+    message: Schema.String,
+    command: Schema.optional(Schema.String),
+    code: Schema.optional(Schema.String),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
 
 export const ReadyFrameSchema = Schema.Struct({
   type: Schema.Literal("ready"),
   protocolVersion: Schema.Int,
   supportedProtocolVersions: Schema.optional(Schema.Array(Schema.Int)),
   maxFrameBytes: Schema.optional(Schema.Int),
-  maxReassembledFrameBytes: Schema.optional(Schema.Int)
-})
-export type ReadyFrame = typeof ReadyFrameSchema["Type"]
+  maxReassembledFrameBytes: Schema.optional(Schema.Int),
+});
+export type ReadyFrame = (typeof ReadyFrameSchema)["Type"];
 
 export const RpcChunkFrameSchema = Schema.Struct({
   type: Schema.Literal("rpc_chunk"),
@@ -25,9 +28,9 @@ export const RpcChunkFrameSchema = Schema.Struct({
   index: Schema.Int,
   count: Schema.Int,
   byteLength: Schema.Int,
-  data: Schema.String
-})
-export type RpcChunkFrame = typeof RpcChunkFrameSchema["Type"]
+  data: Schema.String,
+});
+export type RpcChunkFrame = (typeof RpcChunkFrameSchema)["Type"];
 
 export const RpcResponseSchema = Schema.Struct({
   id: Schema.optional(Schema.String),
@@ -36,9 +39,9 @@ export const RpcResponseSchema = Schema.Struct({
   success: Schema.Boolean,
   data: Schema.optional(Schema.Unknown),
   error: Schema.optional(Schema.String),
-  code: Schema.optional(Schema.String)
-})
-export type RpcResponse = typeof RpcResponseSchema["Type"]
+  code: Schema.optional(Schema.String),
+});
+export type RpcResponse = (typeof RpcResponseSchema)["Type"];
 
 export const PromptResultErrorSchema = Schema.Struct({
   message: Schema.String,
@@ -46,8 +49,8 @@ export const PromptResultErrorSchema = Schema.Struct({
   model: Schema.optional(Schema.String),
   httpStatus: Schema.optional(Schema.Number),
   retryable: Schema.optional(Schema.Boolean),
-  code: Schema.optional(Schema.String)
-})
+  code: Schema.optional(Schema.String),
+});
 
 export const PromptResultFrameSchema = Schema.Struct({
   type: Schema.Literal("prompt_result"),
@@ -55,29 +58,29 @@ export const PromptResultFrameSchema = Schema.Struct({
   agentInvoked: Schema.Boolean,
   status: Schema.Literals(["completed", "aborted", "error"]),
   error: Schema.optional(PromptResultErrorSchema),
-  sessionSettled: Schema.Boolean
-})
-export type PromptResultFrame = typeof PromptResultFrameSchema["Type"]
+  sessionSettled: Schema.Boolean,
+});
+export type PromptResultFrame = (typeof PromptResultFrameSchema)["Type"];
 
 export const OpenSessionResultSchema = Schema.Struct({
   cancelled: Schema.Boolean,
   resumed: Schema.Boolean,
   sessionId: Schema.String,
-  sessionFile: Schema.optional(Schema.String)
-})
-export type OpenSessionResult = typeof OpenSessionResultSchema["Type"]
+  sessionFile: Schema.optional(Schema.String),
+});
+export type OpenSessionResult = (typeof OpenSessionResultSchema)["Type"];
 
 export const ModelRefSchema = Schema.Struct({
   provider: Schema.String,
-  id: Schema.String
-})
-export type ModelRef = typeof ModelRefSchema["Type"]
+  id: Schema.String,
+});
+export type ModelRef = (typeof ModelRefSchema)["Type"];
 
 export const ContextUsageSchema = Schema.Struct({
   tokens: Schema.Number,
   contextWindow: Schema.Number,
-  percent: Schema.Number
-})
+  percent: Schema.Number,
+});
 
 export const OmpSessionStateSchema = Schema.Struct({
   model: Schema.optional(Schema.NullOr(ModelRefSchema)),
@@ -94,68 +97,74 @@ export const OmpSessionStateSchema = Schema.Struct({
   isSettled: Schema.optional(Schema.Boolean),
   hasPendingAsyncWork: Schema.optional(Schema.Boolean),
   queuedMessageCount: Schema.optional(Schema.Number),
-  contextUsage: Schema.optional(Schema.NullOr(ContextUsageSchema))
-})
-export type OmpSessionState = typeof OmpSessionStateSchema["Type"]
+  contextUsage: Schema.optional(Schema.NullOr(ContextUsageSchema)),
+});
+export type OmpSessionState = (typeof OmpSessionStateSchema)["Type"];
 
 export type OmpEventFrame =
-  | { readonly type: "_process_exit"; readonly exitCode: number | null; readonly reason: string }
-  | ({ readonly type: string } & Readonly<Record<string, unknown>>)
+  | {
+      readonly type: "_process_exit";
+      readonly exitCode: number | null;
+      readonly reason: string;
+    }
+  | ({ readonly type: string } & Readonly<Record<string, unknown>>);
 
 export interface ExtractedAssistantMessage {
-  readonly text: string
-  readonly stopReason: string | null
-  readonly errorMessage: string | null
-  readonly isInterim: boolean
+  readonly text: string;
+  readonly stopReason: string | null;
+  readonly errorMessage: string | null;
+  readonly isInterim: boolean;
 }
 
 /**
  * Extract displayable assistant text and terminal metadata from an OMP `message_end`
  * or `agent_end` message object.
  */
-export const extractAssistantMessage = (message: unknown): ExtractedAssistantMessage | null => {
+export const extractAssistantMessage = (
+  message: unknown,
+): ExtractedAssistantMessage | null => {
   if (!Predicate.isObject(message)) {
-    return null
+    return null;
   }
-  const obj = message as Record<string, unknown>
+  const obj = message as Record<string, unknown>;
   if (obj.role !== "assistant") {
-    return null
+    return null;
   }
 
-  let text = ""
-  let hasToolCalls = false
-  const content = obj.content
+  let text = "";
+  let hasToolCalls = false;
+  const content = obj.content;
   if (Predicate.isString(content)) {
-    text = content
+    text = content;
   } else if (Array.isArray(content)) {
-    const parts: Array<string> = []
+    const parts: Array<string> = [];
     for (const block of content) {
       if (Predicate.isObject(block)) {
-        const b = block as Record<string, unknown>
+        const b = block as Record<string, unknown>;
         if (b.type === "text" && Predicate.isString(b.text)) {
-          parts.push(b.text)
+          parts.push(b.text);
         } else if (b.type === "toolCall" || b.type === "tool_use") {
-          hasToolCalls = true
+          hasToolCalls = true;
         }
       }
     }
-    text = parts.join("")
+    text = parts.join("");
   }
 
-  const stopReason = Predicate.isString(obj.stopReason) ? obj.stopReason : null
+  const stopReason = Predicate.isString(obj.stopReason) ? obj.stopReason : null;
   const errorMessage = Predicate.isString(obj.errorMessage)
     ? obj.errorMessage
     : Predicate.isString(obj.errorClassificationMessage)
       ? obj.errorClassificationMessage
-      : null
+      : null;
 
   const isInterim =
-    hasToolCalls || stopReason === "toolUse" || stopReason === "tool_use"
+    hasToolCalls || stopReason === "toolUse" || stopReason === "tool_use";
 
   return {
     text,
     stopReason,
     errorMessage,
-    isInterim
-  }
-}
+    isInterim,
+  };
+};

@@ -9,46 +9,48 @@ export type ParsedInput =
   | { readonly _tag: "Thinking"; readonly level: string | null }
   | { readonly _tag: "Compact"; readonly instructions: string | null }
   | { readonly _tag: "Help" }
-  | { readonly _tag: "Prompt"; readonly text: string }
+  | { readonly _tag: "Prompt"; readonly text: string };
 
 export const parseUserInput = (raw: string): ParsedInput => {
-  const trimmed = raw.trim()
+  const trimmed = raw.trim();
   if (!trimmed.startsWith("/")) {
-    return { _tag: "Prompt", text: trimmed }
+    return { _tag: "Prompt", text: trimmed };
   }
 
-  const spaceIdx = trimmed.search(/\s/)
-  const head = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase()
-  const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx).trim()
+  const spaceIdx = trimmed.search(/\s/);
+  const head = (
+    spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)
+  ).toLowerCase();
+  const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx).trim();
 
   switch (head) {
     case "/new":
-      return { _tag: "New", target: rest.length > 0 ? rest : null }
+      return { _tag: "New", target: rest.length > 0 ? rest : null };
     case "/resume":
-      return { _tag: "Resume", sessionId: rest.length > 0 ? rest : null }
+      return { _tag: "Resume", sessionId: rest.length > 0 ? rest : null };
     case "/close":
-      return { _tag: "Close" }
+      return { _tag: "Close" };
     case "/stop":
-      return { _tag: "Stop" }
+      return { _tag: "Stop" };
     case "/followup":
       return rest.length > 0
         ? { _tag: "Followup", message: rest }
-        : { _tag: "Help" }
+        : { _tag: "Help" };
     case "/status":
-      return { _tag: "Status" }
+      return { _tag: "Status" };
     case "/model":
-      return { _tag: "Model", spec: rest.length > 0 ? rest : null }
+      return { _tag: "Model", spec: rest.length > 0 ? rest : null };
     case "/thinking":
-      return { _tag: "Thinking", level: rest.length > 0 ? rest : null }
+      return { _tag: "Thinking", level: rest.length > 0 ? rest : null };
     case "/compact":
-      return { _tag: "Compact", instructions: rest.length > 0 ? rest : null }
+      return { _tag: "Compact", instructions: rest.length > 0 ? rest : null };
     case "/help":
-      return { _tag: "Help" }
+      return { _tag: "Help" };
     default:
       // Forward unrecognized slash commands (e.g. OMP native commands / skills) directly to OMP.
-      return { _tag: "Prompt", text: trimmed }
+      return { _tag: "Prompt", text: trimmed };
   }
-}
+};
 
 export const HELP_TEXT = [
   "**omp-qq-bot 命令列表**",
@@ -64,5 +66,5 @@ export const HELP_TEXT = [
   "- `/compact [说明]` — 压缩当前会话上下文",
   "- `/help` — 显示本帮助信息",
   "",
-  "直接发送普通消息即可开始对话；任务运行期间发送普通消息会实时引导（steer）当前任务。"
-].join("\n")
+  "直接发送普通消息即可开始对话；任务运行期间发送普通消息会实时引导（steer）当前任务。",
+].join("\n");

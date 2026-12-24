@@ -54,6 +54,7 @@ Bridge service connecting [OMP](https://omp.sh) (`omp --mode rpc`) to the offici
 ```bash
 bun run typecheck   # TypeScript type check (bun check)
 bun run lint        # Linter (bun lint --no-script)
+bun run format      # Formatter (bun fmt)
 bun test            # Unit + real OMP RPC integration tests
 bun run start       # Start bridge using .env
 bun run dev         # Start bridge with file watch

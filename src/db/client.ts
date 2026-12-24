@@ -1,11 +1,11 @@
-import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-bun"
-import { Effect, FileSystem, Layer, Path } from "effect"
-import { SqlClient } from "effect/sql"
-import { AppConfig } from "../config.ts"
+import { SqliteClient, SqliteMigrator } from "@effect/sql-sqlite-bun";
+import { Effect, FileSystem, Layer, Path } from "effect";
+import { SqlClient } from "effect/sql";
+import { AppConfig } from "../config.ts";
 
 const migrations = SqliteMigrator.fromRecord({
-  "0001_initial_schema": Effect.gen(function*() {
-    const sql = yield* SqlClient.SqlClient
+  "0001_initial_schema": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
 
     yield* sql`
       CREATE TABLE IF NOT EXISTS bindings (
@@ -19,19 +19,19 @@ const migrations = SqliteMigrator.fromRecord({
         generation INTEGER NOT NULL DEFAULT 1,
         updated_at INTEGER NOT NULL
       )
-    `
+    `;
 
     yield* sql`
       CREATE TABLE IF NOT EXISTS seen_messages (
         msg_id TEXT PRIMARY KEY,
         seen_at INTEGER NOT NULL
       )
-    `
+    `;
 
     yield* sql`
       CREATE INDEX IF NOT EXISTS idx_seen_messages_seen_at
       ON seen_messages (seen_at)
-    `
+    `;
 
     yield* sql`
       CREATE TABLE IF NOT EXISTS outbox (
@@ -47,35 +47,35 @@ const migrations = SqliteMigrator.fromRecord({
         created_at INTEGER NOT NULL,
         sent_at INTEGER
       )
-    `
+    `;
 
     yield* sql`
       CREATE INDEX IF NOT EXISTS idx_outbox_status_id
       ON outbox (status, id)
-    `
-  })
-})
+    `;
+  }),
+});
 
 export const makeSqliteLayer = (filename: string) => {
   const clientLayer = Layer.unwrap(
-    Effect.gen(function*() {
+    Effect.gen(function* () {
       if (filename !== ":memory:") {
-        const fs = yield* FileSystem.FileSystem
-        const path = yield* Path.Path
-        yield* fs.makeDirectory(path.dirname(filename), { recursive: true })
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.makeDirectory(path.dirname(filename), { recursive: true });
       }
-      return SqliteClient.layer({ filename })
-    })
-  )
+      return SqliteClient.layer({ filename });
+    }),
+  );
 
-  const migratorLayer = SqliteMigrator.layer({ loader: migrations })
+  const migratorLayer = SqliteMigrator.layer({ loader: migrations });
 
-  return migratorLayer.pipe(Layer.provideMerge(clientLayer))
-}
+  return migratorLayer.pipe(Layer.provideMerge(clientLayer));
+};
 
 export const DatabaseLive = Layer.unwrap(
-  Effect.gen(function*() {
-    const config = yield* AppConfig
-    return makeSqliteLayer(config.storage.dbPath)
-  })
-)
+  Effect.gen(function* () {
+    const config = yield* AppConfig;
+    return makeSqliteLayer(config.storage.dbPath);
+  }),
+);

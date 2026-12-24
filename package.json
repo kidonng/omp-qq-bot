@@ -7,6 +7,7 @@
     "dev": "bun --watch run src/main.ts",
     "typecheck": "bun check",
     "lint": "bun lint --no-script",
+    "format": "bun fmt",
     "test": "bun test"
   },
   "devDependencies": {

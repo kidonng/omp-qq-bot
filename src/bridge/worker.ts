@@ -15,64 +15,64 @@ import {
   Queue,
   Result,
   Schema,
-  Scope
-} from "effect"
-import { ChildProcessSpawner } from "effect/process"
-import { AppConfig } from "../config.ts"
-import { type Binding, BridgeStore, type ChatType } from "../db/store.ts"
-import { type OmpClientHandle, spawnOmpClient } from "../omp/client.ts"
+  Scope,
+} from "effect";
+import { ChildProcessSpawner } from "effect/process";
+import { AppConfig } from "../config.ts";
+import { type Binding, BridgeStore, type ChatType } from "../db/store.ts";
+import { type OmpClientHandle, spawnOmpClient } from "../omp/client.ts";
 import {
   extractAssistantMessage,
   type OmpEventFrame,
   OmpRpcError,
-  PromptResultFrameSchema
-} from "../omp/protocol.ts"
-import type { InboundMessage } from "../qq/schema.ts"
-import { HELP_TEXT, parseUserInput } from "./commands.ts"
-import { DeliveryService } from "./delivery.ts"
+  PromptResultFrameSchema,
+} from "../omp/protocol.ts";
+import type { InboundMessage } from "../qq/schema.ts";
+import { HELP_TEXT, parseUserInput } from "./commands.ts";
+import { DeliveryService } from "./delivery.ts";
 
-const MAX_ACCUMULATED_TEXT_CHARS = 256 * 1024
-const decodePromptResult = Schema.decodeUnknownEffect(PromptResultFrameSchema)
+const MAX_ACCUMULATED_TEXT_CHARS = 256 * 1024;
+const decodePromptResult = Schema.decodeUnknownEffect(PromptResultFrameSchema);
 
 interface QueuedTurn {
-  readonly text: string
-  readonly replyToMsgId: string
-  readonly senderId: string
+  readonly text: string;
+  readonly replyToMsgId: string;
+  readonly senderId: string;
 }
 
 interface ActiveTurn {
-  readonly requestId: string
-  readonly replyToMsgId: string
-  readonly fiber: Fiber.Fiber<void, never>
-  aborted: boolean
+  readonly requestId: string;
+  readonly replyToMsgId: string;
+  readonly fiber: Fiber.Fiber<void, never>;
+  aborted: boolean;
 }
 
 interface AttachedRuntime {
-  readonly client: OmpClientHandle
-  readonly scope: Scope.Closeable
-  readonly cwd: string
-  lastActivityMs: number
+  readonly client: OmpClientHandle;
+  readonly scope: Scope.Closeable;
+  readonly cwd: string;
+  lastActivityMs: number;
 }
 
 interface ChatState {
-  readonly chatKey: string
-  readonly chatType: ChatType
-  readonly targetId: string
-  binding: Binding | null
-  runtime: AttachedRuntime | null
-  activeTurn: ActiveTurn | null
-  readonly pendingQueue: Array<QueuedTurn>
+  readonly chatKey: string;
+  readonly chatType: ChatType;
+  readonly targetId: string;
+  binding: Binding | null;
+  runtime: AttachedRuntime | null;
+  activeTurn: ActiveTurn | null;
+  readonly pendingQueue: Array<QueuedTurn>;
 }
 
 type ActorMessage =
   | { readonly _tag: "Inbound"; readonly msg: InboundMessage }
   | { readonly _tag: "TurnDone"; readonly requestId: string }
-  | { readonly _tag: "EvictIfIdle" }
+  | { readonly _tag: "EvictIfIdle" };
 
 const sanitizeWorkspaceName = (raw: string): string => {
-  const cleaned = raw.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "_")
-  return cleaned.length > 0 ? cleaned : "default"
-}
+  const cleaned = raw.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "_");
+  return cleaned.length > 0 ? cleaned : "default";
+};
 
 const resolveWorkspacePath = (
   path: Path.Path,
@@ -80,182 +80,219 @@ const resolveWorkspacePath = (
   workspaceRoot: string,
   target: string | null,
   fallbackDir: string | null,
-  chatKey: string
+  chatKey: string,
 ): string => {
   if (target !== null) {
     if (path.isAbsolute(target)) {
-      return path.resolve(target)
+      return path.resolve(target);
     }
     if (target.startsWith("~/")) {
-      const home = Option.getOrElse(homeDir, () => workspaceRoot)
-      return path.resolve(path.join(home, target.slice(2)))
+      const home = Option.getOrElse(homeDir, () => workspaceRoot);
+      return path.resolve(path.join(home, target.slice(2)));
     }
-    return path.resolve(workspaceRoot, sanitizeWorkspaceName(target))
+    return path.resolve(workspaceRoot, sanitizeWorkspaceName(target));
   }
   if (fallbackDir !== null) {
-    return fallbackDir
+    return fallbackDir;
   }
-  return path.resolve(workspaceRoot, sanitizeWorkspaceName(chatKey))
-}
+  return path.resolve(workspaceRoot, sanitizeWorkspaceName(chatKey));
+};
 
-export class WorkerManager extends Context.Service<WorkerManager, {
-  dispatch(msg: InboundMessage): Effect.Effect<void>
-  readonly activeRuntimeCount: Effect.Effect<number>
-}>()("omp-qq-bot/bridge/WorkerManager") {
+export class WorkerManager extends Context.Service<
+  WorkerManager,
+  {
+    dispatch(msg: InboundMessage): Effect.Effect<void>;
+    readonly activeRuntimeCount: Effect.Effect<number>;
+  }
+>()("omp-qq-bot/bridge/WorkerManager") {
   static readonly layer = Layer.effect(
     WorkerManager,
-    Effect.gen(function*() {
-      const config = yield* AppConfig
-      const store = yield* BridgeStore
-      const delivery = yield* DeliveryService
-      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
-      const fs = yield* FileSystem.FileSystem
-      const path = yield* Path.Path
+    Effect.gen(function* () {
+      const config = yield* AppConfig;
+      const store = yield* BridgeStore;
+      const delivery = yield* DeliveryService;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
       const homeDir = yield* Config.option(Config.String("HOME")).pipe(
-        Effect.orElseSucceed(() => Option.none<string>())
-      )
-      const managerScope = yield* Effect.scope
+        Effect.orElseSucceed(() => Option.none<string>()),
+      );
+      const managerScope = yield* Effect.scope;
 
-      const workers = new Map<string, {
-        readonly state: ChatState
-        readonly queue: Queue.Queue<ActorMessage>
-      }>()
+      const workers = new Map<
+        string,
+        {
+          readonly state: ChatState;
+          readonly queue: Queue.Queue<ActorMessage>;
+        }
+      >();
 
       const reply = (
         state: ChatState,
         replyToMsgId: string | null,
-        content: string
+        content: string,
       ): Effect.Effect<void> =>
-        delivery.enqueue({
-          chatKey: state.chatKey,
-          chatType: state.chatType,
-          targetId: state.targetId,
-          replyToMsgId,
-          content
-        }).pipe(Effect.asVoid)
+        delivery
+          .enqueue({
+            chatKey: state.chatKey,
+            chatType: state.chatType,
+            targetId: state.targetId,
+            replyToMsgId,
+            content,
+          })
+          .pipe(Effect.asVoid);
 
-      const releaseRuntime = Effect.fn("WorkerManager.releaseRuntime")(function*(state: ChatState) {
-        const rt = state.runtime
-        if (rt === null) {
-          return
-        }
-        state.runtime = null
-        yield* Scope.close(rt.scope, Exit.succeed(undefined)).pipe(Effect.ignore)
-        yield* Effect.logInfo(`Released OMP runtime for ${state.chatKey} (cwd=${rt.cwd})`)
-      })
+      const releaseRuntime = Effect.fn("WorkerManager.releaseRuntime")(
+        function* (state: ChatState) {
+          const rt = state.runtime;
+          if (rt === null) {
+            return;
+          }
+          state.runtime = null;
+          yield* Scope.close(rt.scope, Exit.succeed(undefined)).pipe(
+            Effect.ignore,
+          );
+          yield* Effect.logInfo(
+            `Released OMP runtime for ${state.chatKey} (cwd=${rt.cwd})`,
+          );
+        },
+      );
 
-      const ensureRuntimeCapacity = Effect.fn("WorkerManager.ensureRuntimeCapacity")(function*(
-        requestingChatKey: string
+      const ensureRuntimeCapacity = Effect.fn(
+        "WorkerManager.ensureRuntimeCapacity",
+      )(function* (
+        requestingChatKey: string,
       ): Effect.fn.Return<void, OmpRpcError> {
-        let connected = 0
-        let oldestIdle: ChatState | null = null
+        let connected = 0;
+        let oldestIdle: ChatState | null = null;
 
         for (const entry of workers.values()) {
-          const st = entry.state
+          const st = entry.state;
           if (st.runtime !== null) {
-            connected += 1
+            connected += 1;
             if (
               st.chatKey !== requestingChatKey &&
               st.activeTurn === null &&
               st.pendingQueue.length === 0
             ) {
-              if (oldestIdle === null || st.runtime.lastActivityMs < oldestIdle.runtime!.lastActivityMs) {
-                oldestIdle = st
+              if (
+                oldestIdle === null ||
+                st.runtime.lastActivityMs < oldestIdle.runtime!.lastActivityMs
+              ) {
+                oldestIdle = st;
               }
             }
           }
         }
 
         if (connected < config.worker.maxWorkers) {
-          return
+          return;
         }
 
         if (oldestIdle !== null) {
           yield* Effect.logInfo(
-            `Worker pool at max (${config.worker.maxWorkers}); evicting idle runtime ${oldestIdle.chatKey}`
-          )
-          yield* releaseRuntime(oldestIdle)
-          return
+            `Worker pool at max (${config.worker.maxWorkers}); evicting idle runtime ${oldestIdle.chatKey}`,
+          );
+          yield* releaseRuntime(oldestIdle);
+          return;
         }
 
         return yield* new OmpRpcError({
-          message: `当前同时运行的会话已达上限 (${config.worker.maxWorkers})，请稍后重试。`
-        })
-      })
+          message: `当前同时运行的会话已达上限 (${config.worker.maxWorkers})，请稍后重试。`,
+        });
+      });
 
-      const attachRuntime = Effect.fn("WorkerManager.attachRuntime")(function*(
+      const attachRuntime = Effect.fn("WorkerManager.attachRuntime")(function* (
         state: ChatState,
         cwd: string,
-        resumeSessionId: string | null
+        resumeSessionId: string | null,
       ): Effect.fn.Return<AttachedRuntime, OmpRpcError> {
         if (state.runtime !== null) {
-          const alive = yield* state.runtime.client.isAlive
+          const alive = yield* state.runtime.client.isAlive;
           if (alive && state.runtime.cwd === cwd) {
-            state.runtime.lastActivityMs = DateTime.toEpochMillis(yield* DateTime.now)
-            return state.runtime
+            state.runtime.lastActivityMs = DateTime.toEpochMillis(
+              yield* DateTime.now,
+            );
+            return state.runtime;
           }
-          yield* releaseRuntime(state)
+          yield* releaseRuntime(state);
         }
 
-        yield* ensureRuntimeCapacity(state.chatKey)
+        yield* ensureRuntimeCapacity(state.chatKey);
 
         yield* fs.makeDirectory(cwd, { recursive: true }).pipe(
-          Effect.mapError((cause) =>
-            new OmpRpcError({
-              message: `无法创建工作目录 ${cwd}: ${String(cause)}`,
-              cause
-            })
-          )
-        )
+          Effect.mapError(
+            (cause) =>
+              new OmpRpcError({
+                message: `无法创建工作目录 ${cwd}: ${String(cause)}`,
+                cause,
+              }),
+          ),
+        );
 
-        const scope = yield* Scope.make()
+        const scope = yield* Scope.make();
         const clientResult = yield* spawnOmpClient({
           binary: config.omp.binary,
           profile: config.omp.profile,
           extraArgs: config.omp.extraArgs,
           envDeny: config.omp.envDeny,
-          cwd
+          cwd,
         }).pipe(
           Scope.provide(scope),
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.result
-        )
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            spawner,
+          ),
+          Effect.result,
+        );
 
         if (Result.isFailure(clientResult)) {
-          yield* Scope.close(scope, Exit.succeed(undefined)).pipe(Effect.ignore)
-          return yield* clientResult.failure
+          yield* Scope.close(scope, Exit.succeed(undefined)).pipe(
+            Effect.ignore,
+          );
+          return yield* clientResult.failure;
         }
 
-        const client = clientResult.success
+        const client = clientResult.success;
 
         if (resumeSessionId !== null && resumeSessionId.length > 0) {
-          const openRes = yield* client.openSession({ sessionId: resumeSessionId }).pipe(Effect.result)
+          const openRes = yield* client
+            .openSession({ sessionId: resumeSessionId })
+            .pipe(Effect.result);
           if (Result.isFailure(openRes)) {
             yield* Effect.logWarning(
-              `Could not resume session ${resumeSessionId} for ${state.chatKey}: ${openRes.failure.message}; keeping fresh session`
-            )
+              `Could not resume session ${resumeSessionId} for ${state.chatKey}: ${openRes.failure.message}; keeping fresh session`,
+            );
           }
         }
 
-        const nowMs = DateTime.toEpochMillis(yield* DateTime.now)
+        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
         const runtime: AttachedRuntime = {
           client,
           scope,
           cwd,
-          lastActivityMs: nowMs
-        }
-        state.runtime = runtime
-        return runtime
-      })
+          lastActivityMs: nowMs,
+        };
+        state.runtime = runtime;
+        return runtime;
+      });
 
-      const syncBindingFromRuntime = Effect.fn("WorkerManager.syncBindingFromRuntime")(function*(
+      const syncBindingFromRuntime = Effect.fn(
+        "WorkerManager.syncBindingFromRuntime",
+      )(function* (
         state: ChatState,
         runtime: AttachedRuntime,
-        bumpGeneration = false
+        bumpGeneration = false,
       ) {
-        const stOpt = yield* runtime.client.getState().pipe(Effect.option)
-        const sessionId = stOpt._tag === "Some" ? (stOpt.value.sessionId ?? state.binding?.session_id ?? null) : (state.binding?.session_id ?? null)
-        const sessionFile = stOpt._tag === "Some" ? (stOpt.value.sessionFile ?? state.binding?.session_file ?? null) : (state.binding?.session_file ?? null)
+        const stOpt = yield* runtime.client.getState().pipe(Effect.option);
+        const sessionId =
+          stOpt._tag === "Some"
+            ? (stOpt.value.sessionId ?? state.binding?.session_id ?? null)
+            : (state.binding?.session_id ?? null);
+        const sessionFile =
+          stOpt._tag === "Some"
+            ? (stOpt.value.sessionFile ?? state.binding?.session_file ?? null)
+            : (state.binding?.session_file ?? null);
 
         const updated = yield* store.upsertBinding({
           chatKey: state.chatKey,
@@ -265,291 +302,353 @@ export class WorkerManager extends Context.Service<WorkerManager, {
           sessionId,
           sessionFile,
           status: "open",
-          bumpGeneration
-        })
-        state.binding = updated
-        return updated
-      })
+          bumpGeneration,
+        });
+        state.binding = updated;
+        return updated;
+      });
 
-      const ensureOpenSession = Effect.fn("WorkerManager.ensureOpenSession")(function*(
-        state: ChatState
-      ): Effect.fn.Return<AttachedRuntime, OmpRpcError> {
-        if (state.binding === null) {
-          const loaded = yield* store.getBinding(state.chatKey)
-          if (Option.isSome(loaded)) {
-            state.binding = loaded.value
+      const ensureOpenSession = Effect.fn("WorkerManager.ensureOpenSession")(
+        function* (
+          state: ChatState,
+        ): Effect.fn.Return<AttachedRuntime, OmpRpcError> {
+          if (state.binding === null) {
+            const loaded = yield* store.getBinding(state.chatKey);
+            if (Option.isSome(loaded)) {
+              state.binding = loaded.value;
+            }
           }
-        }
 
-        const isOpen = state.binding !== null && state.binding.status === "open"
-        const cwd = isOpen
-          ? state.binding!.workspace_dir
-          : resolveWorkspacePath(
-              path,
-              homeDir,
-              config.storage.workspaceRoot,
-              null,
-              state.binding?.workspace_dir ?? null,
-              state.chatKey
-            )
-        const resumeId = isOpen ? state.binding!.session_id : null
-        const runtime = yield* attachRuntime(state, cwd, resumeId)
+          const isOpen =
+            state.binding !== null && state.binding.status === "open";
+          const cwd = isOpen
+            ? state.binding!.workspace_dir
+            : resolveWorkspacePath(
+                path,
+                homeDir,
+                config.storage.workspaceRoot,
+                null,
+                state.binding?.workspace_dir ?? null,
+                state.chatKey,
+              );
+          const resumeId = isOpen ? state.binding!.session_id : null;
+          const runtime = yield* attachRuntime(state, cwd, resumeId);
 
-        if (!isOpen) {
-          yield* syncBindingFromRuntime(state, runtime, true)
-        } else if (state.binding!.session_id === null) {
-          yield* syncBindingFromRuntime(state, runtime, false)
-        }
+          if (!isOpen) {
+            yield* syncBindingFromRuntime(state, runtime, true);
+          } else if (state.binding!.session_id === null) {
+            yield* syncBindingFromRuntime(state, runtime, false);
+          }
 
-        return runtime
-      })
+          return runtime;
+        },
+      );
 
-      const startTurn = Effect.fn("WorkerManager.startTurn")(function*(
+      const startTurn = Effect.fn("WorkerManager.startTurn")(function* (
         state: ChatState,
         actorQueue: Queue.Queue<ActorMessage>,
-        turn: QueuedTurn
+        turn: QueuedTurn,
       ) {
-        const runtimeRes = yield* ensureOpenSession(state).pipe(Effect.result)
+        const runtimeRes = yield* ensureOpenSession(state).pipe(Effect.result);
         if (Result.isFailure(runtimeRes)) {
-          yield* reply(state, turn.replyToMsgId, `❌ 无法启动 OMP 会话：${runtimeRes.failure.message}`)
-          return
+          yield* reply(
+            state,
+            turn.replyToMsgId,
+            `❌ 无法启动 OMP 会话：${runtimeRes.failure.message}`,
+          );
+          return;
         }
-        const runtime = runtimeRes.success
+        const runtime = runtimeRes.success;
 
         if (state.chatType === "c2c") {
-          yield* delivery.sendC2CTyping(state.targetId, turn.replyToMsgId)
+          yield* delivery.sendC2CTyping(state.targetId, turn.replyToMsgId);
         }
 
         // Subscribe to events before sending prompt so early frames are never missed.
-        const turnScope = yield* Scope.make()
-        const events = yield* runtime.client.subscribeEvents.pipe(Scope.provide(turnScope))
+        const turnScope = yield* Scope.make();
+        const events = yield* runtime.client.subscribeEvents.pipe(
+          Scope.provide(turnScope),
+        );
 
-        const ackRes = yield* runtime.client.prompt(turn.text).pipe(Effect.result)
+        const ackRes = yield* runtime.client
+          .prompt(turn.text)
+          .pipe(Effect.result);
         if (Result.isFailure(ackRes)) {
-          yield* Scope.close(turnScope, Exit.succeed(undefined)).pipe(Effect.ignore)
-          yield* reply(state, turn.replyToMsgId, `❌ 提交任务失败：${ackRes.failure.message}`)
-          return
+          yield* Scope.close(turnScope, Exit.succeed(undefined)).pipe(
+            Effect.ignore,
+          );
+          yield* reply(
+            state,
+            turn.replyToMsgId,
+            `❌ 提交任务失败：${ackRes.failure.message}`,
+          );
+          return;
         }
 
-        const ack = ackRes.success
-        const requestId = ack.requestId
+        const ack = ackRes.success;
+        const requestId = ack.requestId;
 
-        const turnBody = Effect.gen(function*() {
-          const interimLimit = state.chatType === "c2c"
-            ? config.qq.c2cInterimLimit
-            : config.qq.groupInterimLimit
-          const commandOutputs: Array<string> = []
-          let accumulatedChars = 0
-          let interimSentCount = 0
-          let pendingFinalText: string | null = null
-          let lastStopReason: string | null = null
-          let lastErrorMessage: string | null = null
+        const turnBody = Effect.gen(function* () {
+          const interimLimit =
+            state.chatType === "c2c"
+              ? config.qq.c2cInterimLimit
+              : config.qq.groupInterimLimit;
+          const commandOutputs: Array<string> = [];
+          let accumulatedChars = 0;
+          let interimSentCount = 0;
+          let pendingFinalText: string | null = null;
+          let lastStopReason: string | null = null;
+          let lastErrorMessage: string | null = null;
 
           const clipText = (text: string): string => {
-            const trimmed = text.trim()
-            if (trimmed.length === 0 || accumulatedChars >= MAX_ACCUMULATED_TEXT_CHARS) {
-              return ""
+            const trimmed = text.trim();
+            if (
+              trimmed.length === 0 ||
+              accumulatedChars >= MAX_ACCUMULATED_TEXT_CHARS
+            ) {
+              return "";
             }
-            const remaining = MAX_ACCUMULATED_TEXT_CHARS - accumulatedChars
-            const piece = trimmed.length > remaining ? trimmed.slice(0, remaining) : trimmed
-            accumulatedChars += piece.length
-            return piece
-          }
+            const remaining = MAX_ACCUMULATED_TEXT_CHARS - accumulatedChars;
+            const piece =
+              trimmed.length > remaining
+                ? trimmed.slice(0, remaining)
+                : trimmed;
+            accumulatedChars += piece.length;
+            return piece;
+          };
 
           const emitInterim = (text: string): Effect.Effect<void> => {
             if (text.length === 0 || interimSentCount >= interimLimit) {
-              return Effect.void
+              return Effect.void;
             }
-            interimSentCount += 1
-            return reply(state, turn.replyToMsgId, text)
-          }
+            interimSentCount += 1;
+            return reply(state, turn.replyToMsgId, text);
+          };
 
           const handleEvent = (frame: OmpEventFrame): Effect.Effect<void> =>
-            Effect.gen(function*() {
+            Effect.gen(function* () {
               if (frame.type === "message_end") {
-                const extracted = extractAssistantMessage(frame.message)
+                const extracted = extractAssistantMessage(frame.message);
                 if (extracted !== null) {
                   if (extracted.stopReason !== null) {
-                    lastStopReason = extracted.stopReason
+                    lastStopReason = extracted.stopReason;
                   }
                   if (extracted.errorMessage !== null) {
-                    lastErrorMessage = extracted.errorMessage
+                    lastErrorMessage = extracted.errorMessage;
                   }
-                  const piece = clipText(extracted.text)
+                  const piece = clipText(extracted.text);
                   if (piece.length > 0) {
                     if (extracted.isInterim) {
                       if (pendingFinalText !== null) {
-                        yield* emitInterim(pendingFinalText)
-                        pendingFinalText = null
+                        yield* emitInterim(pendingFinalText);
+                        pendingFinalText = null;
                       }
-                      yield* emitInterim(piece)
+                      yield* emitInterim(piece);
                     } else {
                       if (pendingFinalText !== null) {
-                        yield* emitInterim(pendingFinalText)
+                        yield* emitInterim(pendingFinalText);
                       }
-                      pendingFinalText = piece
+                      pendingFinalText = piece;
                     }
                   }
                 }
-                return
+                return;
               }
-              if (frame.type === "tool_execution_start" && pendingFinalText !== null) {
-                const toFlush = pendingFinalText
-                pendingFinalText = null
-                yield* emitInterim(toFlush)
-                return
+              if (
+                frame.type === "tool_execution_start" &&
+                pendingFinalText !== null
+              ) {
+                const toFlush = pendingFinalText;
+                pendingFinalText = null;
+                yield* emitInterim(toFlush);
+                return;
               }
-              if (frame.type === "command_output" && Predicate.isString(frame.text)) {
-                const piece = clipText(frame.text)
+              if (
+                frame.type === "command_output" &&
+                Predicate.isString(frame.text)
+              ) {
+                const piece = clipText(frame.text);
                 if (piece.length > 0) {
-                  commandOutputs.push(piece)
+                  commandOutputs.push(piece);
                 }
               }
-            })
+            });
 
           if (!ack.agentInvoked) {
             // Local synchronous slash command: briefly drain any command_output already emitted.
-            yield* Effect.sleep(Duration.millis(80))
+            yield* Effect.sleep(Duration.millis(80));
             while (true) {
               const nextOpt = yield* PubSub.take(events).pipe(
-                Effect.timeoutOption(Duration.millis(20))
-              )
+                Effect.timeoutOption(Duration.millis(20)),
+              );
               if (Option.isNone(nextOpt)) {
-                break
+                break;
               }
-              yield* handleEvent(nextOpt.value)
+              yield* handleEvent(nextOpt.value);
             }
-            const outputText = commandOutputs.join("\n\n") || "✅ 命令已执行。"
-            yield* reply(state, turn.replyToMsgId, outputText)
-            return
+            const outputText = commandOutputs.join("\n\n") || "✅ 命令已执行。";
+            yield* reply(state, turn.replyToMsgId, outputText);
+            return;
           }
 
-          let finalStatus: "completed" | "aborted" | "error"
-          let resultErrorMsg: string | null = null
-          let processDied = false
+          let finalStatus: "completed" | "aborted" | "error";
+          let resultErrorMsg: string | null = null;
+          let processDied = false;
 
           while (true) {
-            const frame = yield* PubSub.take(events)
+            const frame = yield* PubSub.take(events);
 
             if (frame.type === "_process_exit") {
-              processDied = true
-              finalStatus = "error"
-              resultErrorMsg = Predicate.isString(frame.reason) ? frame.reason : "OMP 进程异常退出"
-              break
+              processDied = true;
+              finalStatus = "error";
+              resultErrorMsg = Predicate.isString(frame.reason)
+                ? frame.reason
+                : "OMP 进程异常退出";
+              break;
             }
 
             if (frame.type === "prompt_result") {
-              const parsedOpt = yield* decodePromptResult(frame).pipe(Effect.option)
+              const parsedOpt = yield* decodePromptResult(frame).pipe(
+                Effect.option,
+              );
               if (parsedOpt._tag === "Some") {
-                const pr = parsedOpt.value
+                const pr = parsedOpt.value;
                 if (pr.id === undefined || pr.id === requestId) {
-                  finalStatus = pr.status
+                  finalStatus = pr.status;
                   if (pr.error !== undefined) {
-                    resultErrorMsg = pr.error.message
+                    resultErrorMsg = pr.error.message;
                   }
-                  break
+                  break;
                 }
               }
-              continue
+              continue;
             }
 
-            yield* handleEvent(frame)
+            yield* handleEvent(frame);
           }
 
           if (processDied) {
-            yield* releaseRuntime(state)
+            yield* releaseRuntime(state);
           } else {
-            runtime.lastActivityMs = DateTime.toEpochMillis(yield* DateTime.now)
-            yield* syncBindingFromRuntime(state, runtime, false).pipe(Effect.ignore)
+            runtime.lastActivityMs = DateTime.toEpochMillis(
+              yield* DateTime.now,
+            );
+            yield* syncBindingFromRuntime(state, runtime, false).pipe(
+              Effect.ignore,
+            );
           }
 
-          const bodyText = pendingFinalText ?? commandOutputs.join("\n\n")
+          const bodyText = pendingFinalText ?? commandOutputs.join("\n\n");
 
           if (finalStatus === "aborted" || state.activeTurn?.aborted) {
-            const msg = bodyText.length > 0
-              ? `${bodyText}\n\n---\n⏹️ 任务已中止。`
-              : "⏹️ 任务已中止。"
-            yield* reply(state, turn.replyToMsgId, msg)
+            const msg =
+              bodyText.length > 0
+                ? `${bodyText}\n\n---\n⏹️ 任务已中止。`
+                : "⏹️ 任务已中止。";
+            yield* reply(state, turn.replyToMsgId, msg);
           } else if (finalStatus === "error" || lastStopReason === "error") {
-            const detail = resultErrorMsg ?? lastErrorMessage ?? "未知错误"
-            const msg = bodyText.length > 0
-              ? `${bodyText}\n\n---\n❌ 执行出错：${detail}`
-              : `❌ 执行出错：${detail}`
-            yield* reply(state, turn.replyToMsgId, msg)
+            const detail = resultErrorMsg ?? lastErrorMessage ?? "未知错误";
+            const msg =
+              bodyText.length > 0
+                ? `${bodyText}\n\n---\n❌ 执行出错：${detail}`
+                : `❌ 执行出错：${detail}`;
+            yield* reply(state, turn.replyToMsgId, msg);
           } else if (bodyText.length > 0) {
-            yield* reply(state, turn.replyToMsgId, bodyText)
+            yield* reply(state, turn.replyToMsgId, bodyText);
           } else if (interimSentCount === 0) {
-            yield* reply(state, turn.replyToMsgId, "✅ 任务已完成（无文本输出）。")
+            yield* reply(
+              state,
+              turn.replyToMsgId,
+              "✅ 任务已完成（无文本输出）。",
+            );
           }
         }).pipe(
           Effect.catchCause((cause) =>
-            Effect.gen(function*() {
-              yield* Effect.logError(`Turn fiber failed for ${state.chatKey}: ${String(cause)}`)
-              yield* reply(state, turn.replyToMsgId, "❌ 执行过程中发生内部错误，请查看服务端日志。")
-            })
+            Effect.gen(function* () {
+              yield* Effect.logError(
+                `Turn fiber failed for ${state.chatKey}: ${String(cause)}`,
+              );
+              yield* reply(
+                state,
+                turn.replyToMsgId,
+                "❌ 执行过程中发生内部错误，请查看服务端日志。",
+              );
+            }),
           ),
           Effect.ensuring(
-            Effect.gen(function*() {
-              yield* Scope.close(turnScope, Exit.succeed(undefined)).pipe(Effect.ignore)
-              yield* Queue.offer(actorQueue, { _tag: "TurnDone", requestId })
-            })
-          )
-        )
+            Effect.gen(function* () {
+              yield* Scope.close(turnScope, Exit.succeed(undefined)).pipe(
+                Effect.ignore,
+              );
+              yield* Queue.offer(actorQueue, { _tag: "TurnDone", requestId });
+            }),
+          ),
+        );
 
-        const fiber = yield* Effect.forkDetach(turnBody)
+        const fiber = yield* Effect.forkDetach(turnBody);
         state.activeTurn = {
           requestId,
           replyToMsgId: turn.replyToMsgId,
           fiber,
-          aborted: false
-        }
-      })
+          aborted: false,
+        };
+      });
 
-      const requireIdle = (state: ChatState, replyToMsgId: string, actionName: string): Effect.Effect<boolean> =>
-        Effect.gen(function*() {
+      const requireIdle = (
+        state: ChatState,
+        replyToMsgId: string,
+        actionName: string,
+      ): Effect.Effect<boolean> =>
+        Effect.gen(function* () {
           if (state.activeTurn !== null || state.pendingQueue.length > 0) {
             yield* reply(
               state,
               replyToMsgId,
-              `⚠️ 当前有任务正在运行或排队，无法执行 ${actionName}。请等待完成或先发送 \`/stop\`。`
-            )
-            return false
+              `⚠️ 当前有任务正在运行或排队，无法执行 ${actionName}。请等待完成或先发送 \`/stop\`。`,
+            );
+            return false;
           }
-          return true
-        })
+          return true;
+        });
 
-      const handleInbound = Effect.fn("WorkerManager.handleInbound")(function*(
+      const handleInbound = Effect.fn("WorkerManager.handleInbound")(function* (
         state: ChatState,
         actorQueue: Queue.Queue<ActorMessage>,
-        msg: InboundMessage
+        msg: InboundMessage,
       ) {
-        const parsed = parseUserInput(msg.content)
+        const parsed = parseUserInput(msg.content);
 
         switch (parsed._tag) {
           case "Help": {
-            yield* reply(state, msg.msgId, HELP_TEXT)
-            return
+            yield* reply(state, msg.msgId, HELP_TEXT);
+            return;
           }
 
           case "Stop": {
-            const dropped = state.pendingQueue.length
-            state.pendingQueue.length = 0
+            const dropped = state.pendingQueue.length;
+            state.pendingQueue.length = 0;
 
             if (state.activeTurn === null) {
               yield* reply(
                 state,
                 msg.msgId,
-                dropped > 0 ? `⏹️ 已清空 ${dropped} 条排队任务。` : "当前没有正在运行的任务。"
-              )
-              return
+                dropped > 0
+                  ? `⏹️ 已清空 ${dropped} 条排队任务。`
+                  : "当前没有正在运行的任务。",
+              );
+              return;
             }
 
-            state.activeTurn.aborted = true
+            state.activeTurn.aborted = true;
             if (state.runtime !== null) {
-              const abortRes = yield* state.runtime.client.abort().pipe(Effect.result)
+              const abortRes = yield* state.runtime.client
+                .abort()
+                .pipe(Effect.result);
               if (Result.isFailure(abortRes)) {
-                yield* Effect.logWarning(`OMP abort failed for ${state.chatKey}: ${abortRes.failure.message}`)
-                yield* releaseRuntime(state)
+                yield* Effect.logWarning(
+                  `OMP abort failed for ${state.chatKey}: ${abortRes.failure.message}`,
+                );
+                yield* releaseRuntime(state);
               }
             }
             yield* reply(
@@ -557,62 +656,76 @@ export class WorkerManager extends Context.Service<WorkerManager, {
               msg.msgId,
               dropped > 0
                 ? `⏹️ 已发送中止请求，并清空 ${dropped} 条排队任务。`
-                : "⏹️ 已发送中止请求。"
-            )
-            return
+                : "⏹️ 已发送中止请求。",
+            );
+            return;
           }
 
           case "Status": {
             if (state.binding === null) {
-              const loaded = yield* store.getBinding(state.chatKey)
+              const loaded = yield* store.getBinding(state.chatKey);
               if (Option.isSome(loaded)) {
-                state.binding = loaded.value
+                state.binding = loaded.value;
               }
             }
 
-            const lines: Array<string> = ["**当前会话状态**", ""]
+            const lines: Array<string> = ["**当前会话状态**", ""];
             if (state.binding === null) {
-              lines.push("- 绑定状态：未创建（发送任意消息或 `/new` 自动开启）")
+              lines.push(
+                "- 绑定状态：未创建（发送任意消息或 `/new` 自动开启）",
+              );
             } else {
-              lines.push(`- 绑定状态：\`${state.binding.status}\``)
-              lines.push(`- 工作目录：\`${state.binding.workspace_dir}\``)
-              lines.push(`- Session ID：\`${state.binding.session_id ?? "未初始化"}\``)
+              lines.push(`- 绑定状态：\`${state.binding.status}\``);
+              lines.push(`- 工作目录：\`${state.binding.workspace_dir}\``);
+              lines.push(
+                `- Session ID：\`${state.binding.session_id ?? "未初始化"}\``,
+              );
             }
 
-            const runtimeConnected = state.runtime !== null && (yield* state.runtime.client.isAlive)
-            lines.push(`- OMP 进程：${runtimeConnected ? "已连接" : "空闲已释放"}`)
-            lines.push(`- 任务状态：${state.activeTurn !== null ? "运行中" : "空闲"}（排队 ${state.pendingQueue.length} 条）`)
+            const runtimeConnected =
+              state.runtime !== null && (yield* state.runtime.client.isAlive);
+            lines.push(
+              `- OMP 进程：${runtimeConnected ? "已连接" : "空闲已释放"}`,
+            );
+            lines.push(
+              `- 任务状态：${state.activeTurn !== null ? "运行中" : "空闲"}（排队 ${state.pendingQueue.length} 条）`,
+            );
 
             if (runtimeConnected && state.runtime !== null) {
-              const stOpt = yield* state.runtime.client.getState().pipe(Effect.option)
+              const stOpt = yield* state.runtime.client
+                .getState()
+                .pipe(Effect.option);
               if (stOpt._tag === "Some") {
-                const st = stOpt.value
+                const st = stOpt.value;
                 if (st.model !== null && st.model !== undefined) {
-                  lines.push(`- 模型：\`${st.model.provider}/${st.model.id}\``)
+                  lines.push(`- 模型：\`${st.model.provider}/${st.model.id}\``);
                 }
-                if (st.thinkingLevel !== null && st.thinkingLevel !== undefined) {
-                  lines.push(`- Thinking：\`${st.thinkingLevel}\``)
+                if (
+                  st.thinkingLevel !== null &&
+                  st.thinkingLevel !== undefined
+                ) {
+                  lines.push(`- Thinking：\`${st.thinkingLevel}\``);
                 }
                 if (st.contextUsage !== null && st.contextUsage !== undefined) {
                   lines.push(
-                    `- 上下文：${st.contextUsage.tokens}/${st.contextUsage.contextWindow} (${st.contextUsage.percent.toFixed(1)}%)`
-                  )
+                    `- 上下文：${st.contextUsage.tokens}/${st.contextUsage.contextWindow} (${st.contextUsage.percent.toFixed(1)}%)`,
+                  );
                 }
               }
             }
 
-            yield* reply(state, msg.msgId, lines.join("\n"))
-            return
+            yield* reply(state, msg.msgId, lines.join("\n"));
+            return;
           }
 
           case "New": {
             if (!(yield* requireIdle(state, msg.msgId, "/new"))) {
-              return
+              return;
             }
             if (state.binding === null) {
-              const loaded = yield* store.getBinding(state.chatKey)
+              const loaded = yield* store.getBinding(state.chatKey);
               if (Option.isSome(loaded)) {
-                state.binding = loaded.value
+                state.binding = loaded.value;
               }
             }
 
@@ -622,378 +735,516 @@ export class WorkerManager extends Context.Service<WorkerManager, {
               config.storage.workspaceRoot,
               parsed.target,
               state.binding?.workspace_dir ?? null,
-              state.chatKey
-            )
+              state.chatKey,
+            );
 
             // Always start a fresh session on /new.
             if (state.runtime !== null && state.runtime.cwd === targetDir) {
-              const alive = yield* state.runtime.client.isAlive
+              const alive = yield* state.runtime.client.isAlive;
               if (alive) {
-                const newRes = yield* state.runtime.client.newSession().pipe(Effect.result)
+                const newRes = yield* state.runtime.client
+                  .newSession()
+                  .pipe(Effect.result);
                 if (Result.isFailure(newRes)) {
-                  yield* releaseRuntime(state)
+                  yield* releaseRuntime(state);
                 }
               } else {
-                yield* releaseRuntime(state)
+                yield* releaseRuntime(state);
               }
             } else {
-              yield* releaseRuntime(state)
+              yield* releaseRuntime(state);
             }
 
-            const runtimeRes = yield* attachRuntime(state, targetDir, null).pipe(Effect.result)
+            const runtimeRes = yield* attachRuntime(
+              state,
+              targetDir,
+              null,
+            ).pipe(Effect.result);
             if (Result.isFailure(runtimeRes)) {
-              yield* reply(state, msg.msgId, `❌ 新建会话失败：${runtimeRes.failure.message}`)
-              return
+              yield* reply(
+                state,
+                msg.msgId,
+                `❌ 新建会话失败：${runtimeRes.failure.message}`,
+              );
+              return;
             }
 
-            const binding = yield* syncBindingFromRuntime(state, runtimeRes.success, true)
+            const binding = yield* syncBindingFromRuntime(
+              state,
+              runtimeRes.success,
+              true,
+            );
             yield* reply(
               state,
               msg.msgId,
               [
                 "✅ 已开启新会话",
                 `- 工作目录：\`${binding.workspace_dir}\``,
-                `- Session ID：\`${binding.session_id ?? "-"}\``
-              ].join("\n")
-            )
-            return
+                `- Session ID：\`${binding.session_id ?? "-"}\``,
+              ].join("\n"),
+            );
+            return;
           }
 
           case "Resume": {
             if (!(yield* requireIdle(state, msg.msgId, "/resume"))) {
-              return
+              return;
             }
             if (state.binding === null) {
-              const loaded = yield* store.getBinding(state.chatKey)
+              const loaded = yield* store.getBinding(state.chatKey);
               if (Option.isSome(loaded)) {
-                state.binding = loaded.value
+                state.binding = loaded.value;
               }
             }
 
-            const sessionIdToResume = parsed.sessionId ?? state.binding?.session_id ?? null
+            const sessionIdToResume =
+              parsed.sessionId ?? state.binding?.session_id ?? null;
             if (sessionIdToResume === null) {
-              yield* reply(state, msg.msgId, "⚠️ 没有可恢复的历史会话，请先使用 `/new` 或指定 `/resume <session_id>`。")
-              return
+              yield* reply(
+                state,
+                msg.msgId,
+                "⚠️ 没有可恢复的历史会话，请先使用 `/new` 或指定 `/resume <session_id>`。",
+              );
+              return;
             }
 
-            const cwd = state.binding?.workspace_dir ??
-              resolveWorkspacePath(path, homeDir, config.storage.workspaceRoot, null, null, state.chatKey)
+            const cwd =
+              state.binding?.workspace_dir ??
+              resolveWorkspacePath(
+                path,
+                homeDir,
+                config.storage.workspaceRoot,
+                null,
+                null,
+                state.chatKey,
+              );
 
-            const runtimeRes = yield* attachRuntime(state, cwd, null).pipe(Effect.result)
+            const runtimeRes = yield* attachRuntime(state, cwd, null).pipe(
+              Effect.result,
+            );
             if (Result.isFailure(runtimeRes)) {
-              yield* reply(state, msg.msgId, `❌ 启动 OMP 失败：${runtimeRes.failure.message}`)
-              return
+              yield* reply(
+                state,
+                msg.msgId,
+                `❌ 启动 OMP 失败：${runtimeRes.failure.message}`,
+              );
+              return;
             }
 
-            const openRes = yield* runtimeRes.success.client.openSession({
-              sessionId: sessionIdToResume
-            }).pipe(Effect.result)
+            const openRes = yield* runtimeRes.success.client
+              .openSession({
+                sessionId: sessionIdToResume,
+              })
+              .pipe(Effect.result);
 
             if (Result.isFailure(openRes)) {
-              yield* reply(state, msg.msgId, `❌ 恢复会话失败：${openRes.failure.message}`)
-              return
+              yield* reply(
+                state,
+                msg.msgId,
+                `❌ 恢复会话失败：${openRes.failure.message}`,
+              );
+              return;
             }
 
-            const binding = yield* syncBindingFromRuntime(state, runtimeRes.success, true)
+            const binding = yield* syncBindingFromRuntime(
+              state,
+              runtimeRes.success,
+              true,
+            );
             yield* reply(
               state,
               msg.msgId,
               [
                 `✅ 会话已${openRes.success.resumed ? "恢复" : "创建"}`,
                 `- 工作目录：\`${binding.workspace_dir}\``,
-                `- Session ID：\`${openRes.success.sessionId}\``
-              ].join("\n")
-            )
-            return
+                `- Session ID：\`${openRes.success.sessionId}\``,
+              ].join("\n"),
+            );
+            return;
           }
 
           case "Close": {
             if (!(yield* requireIdle(state, msg.msgId, "/close"))) {
-              return
+              return;
             }
-            yield* releaseRuntime(state)
-            const closed = yield* store.closeBinding(state.chatKey)
+            yield* releaseRuntime(state);
+            const closed = yield* store.closeBinding(state.chatKey);
             if (Option.isSome(closed)) {
-              state.binding = closed.value
-              yield* reply(state, msg.msgId, "✅ 已关闭当前会话（历史记录与工作区文件均已保留）。")
+              state.binding = closed.value;
+              yield* reply(
+                state,
+                msg.msgId,
+                "✅ 已关闭当前会话（历史记录与工作区文件均已保留）。",
+              );
             } else {
-              yield* reply(state, msg.msgId, "当前没有打开的会话。")
+              yield* reply(state, msg.msgId, "当前没有打开的会话。");
             }
-            return
+            return;
           }
 
           case "Model": {
-            const runtimeRes = yield* ensureOpenSession(state).pipe(Effect.result)
+            const runtimeRes = yield* ensureOpenSession(state).pipe(
+              Effect.result,
+            );
             if (Result.isFailure(runtimeRes)) {
-              yield* reply(state, msg.msgId, `❌ 无法连接 OMP：${runtimeRes.failure.message}`)
-              return
+              yield* reply(
+                state,
+                msg.msgId,
+                `❌ 无法连接 OMP：${runtimeRes.failure.message}`,
+              );
+              return;
             }
-            const client = runtimeRes.success.client
+            const client = runtimeRes.success.client;
 
             if (parsed.spec === null) {
-              const stOpt = yield* client.getState().pipe(Effect.option)
-              const modelsRes = yield* client.getAvailableModels().pipe(Effect.result)
-              const current = stOpt._tag === "Some" && stOpt.value.model
-                ? `\`${stOpt.value.model.provider}/${stOpt.value.model.id}\``
-                : "未知"
-              const lines = [`**当前模型**：${current}`]
+              const stOpt = yield* client.getState().pipe(Effect.option);
+              const modelsRes = yield* client
+                .getAvailableModels()
+                .pipe(Effect.result);
+              const current =
+                stOpt._tag === "Some" && stOpt.value.model
+                  ? `\`${stOpt.value.model.provider}/${stOpt.value.model.id}\``
+                  : "未知";
+              const lines = [`**当前模型**：${current}`];
               if (Result.isSuccess(modelsRes) && modelsRes.success.length > 0) {
-                lines.push("", "**可用模型（前 20 个）**：")
+                lines.push("", "**可用模型（前 20 个）**：");
                 for (const m of modelsRes.success.slice(0, 20)) {
-                  lines.push(`- \`${m.provider}/${m.id}\``)
+                  lines.push(`- \`${m.provider}/${m.id}\``);
                 }
-                lines.push("", "使用 `/model <provider>/<model>` 切换。")
+                lines.push("", "使用 `/model <provider>/<model>` 切换。");
               }
-              yield* reply(state, msg.msgId, lines.join("\n"))
-              return
+              yield* reply(state, msg.msgId, lines.join("\n"));
+              return;
             }
 
             if (!(yield* requireIdle(state, msg.msgId, "/model"))) {
-              return
+              return;
             }
 
-            const slashIdx = parsed.spec.indexOf("/")
+            const slashIdx = parsed.spec.indexOf("/");
             if (slashIdx <= 0 || slashIdx === parsed.spec.length - 1) {
-              yield* reply(state, msg.msgId, "⚠️ 格式错误，请使用 `/model <provider>/<modelId>`。")
-              return
+              yield* reply(
+                state,
+                msg.msgId,
+                "⚠️ 格式错误，请使用 `/model <provider>/<modelId>`。",
+              );
+              return;
             }
-            const provider = parsed.spec.slice(0, slashIdx)
-            const modelId = parsed.spec.slice(slashIdx + 1)
-            const setRes = yield* client.setModel(provider, modelId).pipe(Effect.result)
+            const provider = parsed.spec.slice(0, slashIdx);
+            const modelId = parsed.spec.slice(slashIdx + 1);
+            const setRes = yield* client
+              .setModel(provider, modelId)
+              .pipe(Effect.result);
             if (Result.isFailure(setRes)) {
-              yield* reply(state, msg.msgId, `❌ 切换模型失败：${setRes.failure.message}`)
-              return
+              yield* reply(
+                state,
+                msg.msgId,
+                `❌ 切换模型失败：${setRes.failure.message}`,
+              );
+              return;
             }
-            yield* reply(state, msg.msgId, `✅ 已切换模型为 \`${provider}/${modelId}\``)
-            return
+            yield* reply(
+              state,
+              msg.msgId,
+              `✅ 已切换模型为 \`${provider}/${modelId}\``,
+            );
+            return;
           }
 
           case "Thinking": {
-            const runtimeRes = yield* ensureOpenSession(state).pipe(Effect.result)
+            const runtimeRes = yield* ensureOpenSession(state).pipe(
+              Effect.result,
+            );
             if (Result.isFailure(runtimeRes)) {
-              yield* reply(state, msg.msgId, `❌ 无法连接 OMP：${runtimeRes.failure.message}`)
-              return
+              yield* reply(
+                state,
+                msg.msgId,
+                `❌ 无法连接 OMP：${runtimeRes.failure.message}`,
+              );
+              return;
             }
-            const client = runtimeRes.success.client
+            const client = runtimeRes.success.client;
 
             if (parsed.level === null) {
-              const stOpt = yield* client.getState().pipe(Effect.option)
-              const levelsRes = yield* client.getAvailableThinkingLevels().pipe(Effect.result)
-              const current = stOpt._tag === "Some" ? (stOpt.value.thinkingLevel ?? "未知") : "未知"
-              const levels = Result.isSuccess(levelsRes) ? levelsRes.success : []
+              const stOpt = yield* client.getState().pipe(Effect.option);
+              const levelsRes = yield* client
+                .getAvailableThinkingLevels()
+                .pipe(Effect.result);
+              const current =
+                stOpt._tag === "Some"
+                  ? (stOpt.value.thinkingLevel ?? "未知")
+                  : "未知";
+              const levels = Result.isSuccess(levelsRes)
+                ? levelsRes.success
+                : [];
               yield* reply(
                 state,
                 msg.msgId,
                 [
                   `**当前 Thinking 等级**：\`${current}\``,
-                  levels.length > 0 ? `**可选等级**：${levels.map((l) => `\`${l}\``).join(", ")}` : "",
-                  "使用 `/thinking <level>` 切换。"
-                ].filter((line) => line.length > 0).join("\n")
-              )
-              return
+                  levels.length > 0
+                    ? `**可选等级**：${levels.map((l) => `\`${l}\``).join(", ")}`
+                    : "",
+                  "使用 `/thinking <level>` 切换。",
+                ]
+                  .filter((line) => line.length > 0)
+                  .join("\n"),
+              );
+              return;
             }
 
             if (!(yield* requireIdle(state, msg.msgId, "/thinking"))) {
-              return
+              return;
             }
 
-            const setRes = yield* client.setThinkingLevel(parsed.level).pipe(Effect.result)
+            const setRes = yield* client
+              .setThinkingLevel(parsed.level)
+              .pipe(Effect.result);
             if (Result.isFailure(setRes)) {
-              yield* reply(state, msg.msgId, `❌ 切换 Thinking 等级失败：${setRes.failure.message}`)
-              return
+              yield* reply(
+                state,
+                msg.msgId,
+                `❌ 切换 Thinking 等级失败：${setRes.failure.message}`,
+              );
+              return;
             }
-            yield* reply(state, msg.msgId, `✅ Thinking 等级已切换为 \`${parsed.level}\``)
-            return
+            yield* reply(
+              state,
+              msg.msgId,
+              `✅ Thinking 等级已切换为 \`${parsed.level}\``,
+            );
+            return;
           }
 
           case "Compact": {
             if (!(yield* requireIdle(state, msg.msgId, "/compact"))) {
-              return
+              return;
             }
-            const runtimeRes = yield* ensureOpenSession(state).pipe(Effect.result)
+            const runtimeRes = yield* ensureOpenSession(state).pipe(
+              Effect.result,
+            );
             if (Result.isFailure(runtimeRes)) {
-              yield* reply(state, msg.msgId, `❌ 无法连接 OMP：${runtimeRes.failure.message}`)
-              return
+              yield* reply(
+                state,
+                msg.msgId,
+                `❌ 无法连接 OMP：${runtimeRes.failure.message}`,
+              );
+              return;
             }
             const compactRes = yield* runtimeRes.success.client
               .compact(parsed.instructions ?? undefined)
-              .pipe(Effect.result)
+              .pipe(Effect.result);
             if (Result.isFailure(compactRes)) {
-              yield* reply(state, msg.msgId, `❌ 上下文压缩失败：${compactRes.failure.message}`)
-              return
+              yield* reply(
+                state,
+                msg.msgId,
+                `❌ 上下文压缩失败：${compactRes.failure.message}`,
+              );
+              return;
             }
-            yield* reply(state, msg.msgId, "✅ 上下文压缩完成。")
-            return
+            yield* reply(state, msg.msgId, "✅ 上下文压缩完成。");
+            return;
           }
 
           case "Followup": {
             const turn: QueuedTurn = {
               text: parsed.message,
               replyToMsgId: msg.msgId,
-              senderId: msg.senderId
-            }
+              senderId: msg.senderId,
+            };
             if (state.activeTurn === null) {
-              yield* startTurn(state, actorQueue, turn)
-              return
+              yield* startTurn(state, actorQueue, turn);
+              return;
             }
             if (state.pendingQueue.length >= config.worker.queueCapacity) {
-              yield* reply(state, msg.msgId, `⚠️ 队列已满（上限 ${config.worker.queueCapacity} 条），请稍后再试。`)
-              return
+              yield* reply(
+                state,
+                msg.msgId,
+                `⚠️ 队列已满（上限 ${config.worker.queueCapacity} 条），请稍后再试。`,
+              );
+              return;
             }
-            state.pendingQueue.push(turn)
-            yield* reply(state, msg.msgId, `📥 已加入下一轮任务队列（当前第 ${state.pendingQueue.length} 位）。`)
-            return
+            state.pendingQueue.push(turn);
+            yield* reply(
+              state,
+              msg.msgId,
+              `📥 已加入下一轮任务队列（当前第 ${state.pendingQueue.length} 位）。`,
+            );
+            return;
           }
 
           case "Prompt": {
             if (state.activeTurn !== null) {
               // Decision A: normal text during an active turn steers the running task.
               if (state.runtime !== null) {
-                const steerRes = yield* state.runtime.client.prompt(parsed.text, "steer").pipe(Effect.result)
+                const steerRes = yield* state.runtime.client
+                  .prompt(parsed.text, "steer")
+                  .pipe(Effect.result);
                 if (Result.isSuccess(steerRes)) {
-                  yield* Effect.logInfo(`Steered active turn for ${state.chatKey}`)
-                  return
+                  yield* Effect.logInfo(
+                    `Steered active turn for ${state.chatKey}`,
+                  );
+                  return;
                 }
                 yield* Effect.logWarning(
-                  `Steer failed for ${state.chatKey} (${steerRes.failure.message}); falling back to followup queue`
-                )
+                  `Steer failed for ${state.chatKey} (${steerRes.failure.message}); falling back to followup queue`,
+                );
               }
 
               if (state.pendingQueue.length >= config.worker.queueCapacity) {
-                yield* reply(state, msg.msgId, `⚠️ 队列已满（上限 ${config.worker.queueCapacity} 条），请稍后再试。`)
-                return
+                yield* reply(
+                  state,
+                  msg.msgId,
+                  `⚠️ 队列已满（上限 ${config.worker.queueCapacity} 条），请稍后再试。`,
+                );
+                return;
               }
               state.pendingQueue.push({
                 text: parsed.text,
                 replyToMsgId: msg.msgId,
-                senderId: msg.senderId
-              })
-              yield* reply(state, msg.msgId, `📥 当前无法实时引导，已排入下一轮队列（第 ${state.pendingQueue.length} 位）。`)
-              return
+                senderId: msg.senderId,
+              });
+              yield* reply(
+                state,
+                msg.msgId,
+                `📥 当前无法实时引导，已排入下一轮队列（第 ${state.pendingQueue.length} 位）。`,
+              );
+              return;
             }
 
             yield* startTurn(state, actorQueue, {
               text: parsed.text,
               replyToMsgId: msg.msgId,
-              senderId: msg.senderId
-            })
-            return
+              senderId: msg.senderId,
+            });
+            return;
           }
         }
-      })
+      });
 
-      const getOrCreateWorker = Effect.fn("WorkerManager.getOrCreateWorker")(function*(
-        msg: InboundMessage
-      ) {
-        const existing = workers.get(msg.chatKey)
-        if (existing !== undefined) {
-          return existing
-        }
+      const getOrCreateWorker = Effect.fn("WorkerManager.getOrCreateWorker")(
+        function* (msg: InboundMessage) {
+          const existing = workers.get(msg.chatKey);
+          if (existing !== undefined) {
+            return existing;
+          }
 
-        const state: ChatState = {
-          chatKey: msg.chatKey,
-          chatType: msg.chatType,
-          targetId: msg.targetId,
-          binding: null,
-          runtime: null,
-          activeTurn: null,
-          pendingQueue: []
-        }
-        const actorQueue = yield* Queue.unbounded<ActorMessage>()
+          const state: ChatState = {
+            chatKey: msg.chatKey,
+            chatType: msg.chatType,
+            targetId: msg.targetId,
+            binding: null,
+            runtime: null,
+            activeTurn: null,
+            pendingQueue: [],
+          };
+          const actorQueue = yield* Queue.unbounded<ActorMessage>();
 
-        const actorLoop = Effect.forever(
-          Effect.gen(function*() {
-            const event = yield* Queue.take(actorQueue)
-            switch (event._tag) {
-              case "Inbound": {
-                yield* handleInbound(state, actorQueue, event.msg)
-                break
-              }
-              case "TurnDone": {
-                if (state.activeTurn?.requestId === event.requestId) {
-                  state.activeTurn = null
+          const actorLoop = Effect.forever(
+            Effect.gen(function* () {
+              const event = yield* Queue.take(actorQueue);
+              switch (event._tag) {
+                case "Inbound": {
+                  yield* handleInbound(state, actorQueue, event.msg);
+                  break;
                 }
-                if (state.activeTurn === null && state.pendingQueue.length > 0) {
-                  const nextTurn = state.pendingQueue.shift()!
-                  yield* startTurn(state, actorQueue, nextTurn)
-                }
-                break
-              }
-              case "EvictIfIdle": {
-                if (
-                  state.runtime !== null &&
-                  state.activeTurn === null &&
-                  state.pendingQueue.length === 0 &&
-                  Option.isSome(config.worker.idleTimeout)
-                ) {
-                  const nowMs = DateTime.toEpochMillis(yield* DateTime.now)
-                  const timeoutMs = Duration.toMillis(config.worker.idleTimeout.value)
-                  if (nowMs - state.runtime.lastActivityMs >= timeoutMs) {
-                    yield* releaseRuntime(state)
+                case "TurnDone": {
+                  if (state.activeTurn?.requestId === event.requestId) {
+                    state.activeTurn = null;
                   }
+                  if (
+                    state.activeTurn === null &&
+                    state.pendingQueue.length > 0
+                  ) {
+                    const nextTurn = state.pendingQueue.shift()!;
+                    yield* startTurn(state, actorQueue, nextTurn);
+                  }
+                  break;
                 }
-                break
+                case "EvictIfIdle": {
+                  if (
+                    state.runtime !== null &&
+                    state.activeTurn === null &&
+                    state.pendingQueue.length === 0 &&
+                    Option.isSome(config.worker.idleTimeout)
+                  ) {
+                    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+                    const timeoutMs = Duration.toMillis(
+                      config.worker.idleTimeout.value,
+                    );
+                    if (nowMs - state.runtime.lastActivityMs >= timeoutMs) {
+                      yield* releaseRuntime(state);
+                    }
+                  }
+                  break;
+                }
               }
-            }
-          })
-        ).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logError(`Chat actor ${msg.chatKey} crashed: ${String(cause)}`)
-          )
-        )
+            }),
+          ).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logError(
+                `Chat actor ${msg.chatKey} crashed: ${String(cause)}`,
+              ),
+            ),
+          );
 
-        yield* Effect.forkIn(actorLoop, managerScope)
-        const entry = { state, queue: actorQueue }
-        workers.set(msg.chatKey, entry)
-        return entry
-      })
+          yield* Effect.forkIn(actorLoop, managerScope);
+          const entry = { state, queue: actorQueue };
+          workers.set(msg.chatKey, entry);
+          return entry;
+        },
+      );
 
       // Idle runtime reaper fiber.
       if (Option.isSome(config.worker.idleTimeout)) {
         yield* Effect.forkScoped(
           Effect.forever(
-            Effect.gen(function*() {
-              yield* Effect.sleep(Duration.seconds(60))
+            Effect.gen(function* () {
+              yield* Effect.sleep(Duration.seconds(60));
               for (const entry of workers.values()) {
-                yield* Queue.offer(entry.queue, { _tag: "EvictIfIdle" })
+                yield* Queue.offer(entry.queue, { _tag: "EvictIfIdle" });
               }
-            })
-          )
-        )
+            }),
+          ),
+        );
       }
 
       // Gracefully release all OMP processes on shutdown.
       yield* Effect.addFinalizer(() =>
-        Effect.gen(function*() {
+        Effect.gen(function* () {
           for (const entry of workers.values()) {
             if (entry.state.activeTurn !== null) {
-              yield* Fiber.interrupt(entry.state.activeTurn.fiber).pipe(Effect.ignore)
-              entry.state.activeTurn = null
+              yield* Fiber.interrupt(entry.state.activeTurn.fiber).pipe(
+                Effect.ignore,
+              );
+              entry.state.activeTurn = null;
             }
-            yield* releaseRuntime(entry.state)
+            yield* releaseRuntime(entry.state);
           }
-        })
-      )
+        }),
+      );
 
-      const dispatch = Effect.fn("WorkerManager.dispatch")(function*(msg: InboundMessage) {
-        const entry = yield* getOrCreateWorker(msg)
-        yield* Queue.offer(entry.queue, { _tag: "Inbound", msg })
-      })
+      const dispatch = Effect.fn("WorkerManager.dispatch")(function* (
+        msg: InboundMessage,
+      ) {
+        const entry = yield* getOrCreateWorker(msg);
+        yield* Queue.offer(entry.queue, { _tag: "Inbound", msg });
+      });
 
       const activeRuntimeCount = Effect.sync(() => {
-        let count = 0
+        let count = 0;
         for (const entry of workers.values()) {
           if (entry.state.runtime !== null) {
-            count += 1
+            count += 1;
           }
         }
-        return count
-      })
+        return count;
+      });
 
       return WorkerManager.of({
         dispatch,
-        activeRuntimeCount
-      })
-    })
-  )
+        activeRuntimeCount,
+      });
+    }),
+  );
 }
