@@ -1,0 +1,74 @@
+services:
+  agent:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.agent
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 4g
+    cpus: 2.0
+    env_file:
+      - path: .env.agent
+        required: false
+    environment:
+      OMP_SPAWNER_SOCKET: /run/omp-bridge/spawner.sock
+      OMP_SPAWNER_ALLOWED_ROOT: /srv/workspaces
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,size=2g
+    volumes:
+      - agent_home:/home/agent
+      - workspaces:/srv/workspaces
+      - inbox:/srv/inbox:ro
+      - omp_bridge:/run/omp-bridge
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/omp-bridge/spawner.sock"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  bot:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.bot
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 1.0
+    env_file:
+      - .env
+    environment:
+      OMP_SPAWNER_SOCKET: /run/omp-bridge/spawner.sock
+      DATA_DIR: /data
+      INBOUND_DIR: /srv/inbox
+      WORKSPACE_ROOT: /srv/workspaces
+      WORKSPACE_ALLOW_ANY_PATH: "false"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m
+    volumes:
+      - bot_data:/data
+      - workspaces:/srv/workspaces
+      - inbox:/srv/inbox
+      - omp_bridge:/run/omp-bridge
+    depends_on:
+      agent:
+        condition: service_healthy
+
+volumes:
+  bot_data:
+  agent_home:
+  workspaces:
+  inbox:
+  omp_bridge:

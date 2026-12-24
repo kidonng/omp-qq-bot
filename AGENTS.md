@@ -31,7 +31,8 @@ Bridge service connecting [OMP](https://omp.sh) (`omp --mode rpc-ui --no-ui`) to
 - `src/omp/`:
   - `protocol.ts`: OMP RPC v2 frame schemas (including `extension_ui_request`), host tool definitions/frames, and assistant message extractor (including `isInterim` detection).
   - `frame-decoder.ts`: Strict JSONL + protocol v2 `rpc_chunk` reassembler.
-  - `client.ts`: `spawnOmpClient` (`ChildProcessSpawner` + `Effect.acquireRelease`, configurable `OMP_RPC_MODE` / `OMP_NO_UI`, env denylist filtering, `ready` → `negotiate_protocol(2)` handshake, `prompt` with `images`, `setHostTools` / `sendHostToolResult`, `sendExtensionUIResponse`, request ID correlation, graceful stdin EOF shutdown).
+  - `spawner-protocol.ts`, `spawner-server.ts`, `spawner-client.ts`: Length-prefixed binary stdio bridge over Unix domain socket (`OMP_SPAWNER_SOCKET`) for split-container deployment (`agent` compiles `spawner-server.ts` standalone via `bun build --compile`, enforces `OMP_SPAWNER_ALLOWED_ROOT`, and injects `--append-system-prompt`).
+  - `client.ts`: `spawnOmpClient` (local `ChildProcessSpawner` or remote `spawnSocketProcessTransport` + `Effect.acquireRelease`, configurable `OMP_RPC_MODE` / `OMP_NO_UI`, env denylist filtering, `ready` → `negotiate_protocol(2)` handshake, `prompt` with `images`, `setHostTools` / `sendHostToolResult`, `sendExtensionUIResponse`, request ID correlation, graceful stdin EOF shutdown).
 - `src/bridge/`:
   - `commands.ts`: Bridge slash command parser (`/new`, `/resume`, `/close`, `/stop`, `/followup`, `/status`, `/model`, `/thinking`, `/compact`, `/help`); unrecognized slash inputs pass through to OMP.
   - `chunker.ts`: Markdown fence-safe message splitter (≤ 4000 chars per QQ message).
@@ -40,6 +41,7 @@ Bridge service connecting [OMP](https://omp.sh) (`omp --mode rpc-ui --no-ui`) to
   - `worker.ts`: `WorkerManager` per-chat serialized actors, unbound auto-session creation, immediate quota-capped interim message delivery, `extension_ui_request` dialog orchestration (`form`/`confirm`/`select`/`input`/`editor`/`cancel`), `qq_send_media` host tool with configurable path confinement (`QQ_OUTBOUND_ALLOW_ANY_PATH`) and tiered sync/async upload (`QQ_OUTBOUND_SYNC_MAX_BYTES`), live `steer`, bounded followup queue, `maxWorkers` eviction, and idle runtime reaping.
   - `router.ts`: `BridgeRouter` ACL enforcement (`QQ_ALLOWED_USERS`, `QQ_ALLOWED_GROUPS`, optional `QQ_ALLOWED_GROUP_MEMBERS`) for both messages and `INTERACTION_CREATE` events, plus persistent `msg_id` deduplication.
 - `src/main.ts`: Layer wiring and `BunRuntime.runMain` entrypoint.
+- `docker/`, `compose.yaml`: Split-container Linux server deployment (`bot`: `oven/bun:1.5.0-slim`, `agent`: `fedora:45` + `git` + `mise` managing `oh-my-pi` in persistent volume + `omp-spawner` over shared Unix socket, `INBOUND_DIR` mounted `:ro`, `WORKSPACE_ALLOW_ANY_PATH=false`).
 - `test/`: Unit tests and real OMP RPC integration tests.
 - `dev/`: Local SnowLuma container setup for end-to-end testing with a real QQ account (see `dev/AGENTS.md`). Not part of the bridge runtime architecture.
 

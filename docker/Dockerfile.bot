@@ -1,0 +1,20 @@
+FROM oven/bun:1.5.0-slim
+
+WORKDIR /app
+
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --production
+
+COPY tsconfig.json ./
+COPY src ./src
+
+# Pre-create shared mountpoints owned by uid/gid 1000 (bun) so Docker initializes
+# empty named volumes with matching ownership across bot and agent containers.
+RUN mkdir -p /data /srv/workspaces /srv/inbox /run/omp-bridge \
+    && chown -R bun:bun /app /data /srv/workspaces /srv/inbox /run/omp-bridge \
+    && chmod 0750 /run/omp-bridge
+
+USER bun
+ENV NODE_ENV=production
+
+CMD ["bun", "run", "src/main.ts"]

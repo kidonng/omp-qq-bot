@@ -240,11 +240,7 @@ export class InboundMediaService extends Context.Service<
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
 
-      const inboxRootDir = path.join(
-        config.storage.dataDir,
-        "attachments",
-        "inbox",
-      );
+      const inboxRootDir = config.storage.inboundDir;
 
       const downloadAttachment = Effect.fn("InboundMedia.downloadAttachment")(
         function* (

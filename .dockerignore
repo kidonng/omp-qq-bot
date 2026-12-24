@@ -1,0 +1,12 @@
+# Ignore everything by default (allowlist mode)
+*
+
+!package.json
+!bun.lock
+!tsconfig.json
+!src
+!src/**
+!docker
+!docker/agent-entrypoint.sh
+!docker/Dockerfile.bot
+!docker/Dockerfile.agent

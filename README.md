@@ -62,6 +62,48 @@ bun run start
 bun run dev
 ```
 
+## 容器化隔离部署（推荐 Linux 服务器 / 开放群友）
+
+如果你在 Linux 服务器部署，希望隔离宿主机权限与 Bot 凭证（保护宿主机免受误操作、防止 Agent 接触 `QQ_CLIENT_SECRET` 与 SQLite 数据库），仓库提供了**双容器 + Unix Socket 桥接**方案（无需挂载 `docker.sock`）：
+
+- **`bot` 容器**（`oven/bun:1.5.0-slim`）：仅运行 `omp-qq-bot`，独占 QQ 凭证与 `/data`（SQLite / outbox），强制 `WORKSPACE_ALLOW_ANY_PATH=false`。
+- **`agent` 容器**（`fedora:45` + `git` + [`mise`](https://mise.jdx.dev/) + 独立编译的 `omp-spawner`）：非 root（UID `1000`）、只读根文件系统、`cap_drop: [ALL]`、CPU/内存/PID 限额；`inbox` 以只读挂载（`/srv/inbox:ro`），并自动将沙箱环境与 `mise` 使用规范注入 `omp` 的 `--append-system-prompt`。
+- **`omp` 本体由 `mise` 在持久化卷中管理**：镜像本身不打包 `omp` 二进制，首次启动自动 `mise use -g oh-my-pi@latest`，后续升级无需重建镜像。
+
+### 1. 准备配置
+
+```bash
+cp .env.example .env
+# 可选：通过环境变量配置模型 API Key（也可跳过，直接进容器交互式登录）
+cp .env.agent.example .env.agent
+```
+
+### 2. 构建并启动
+
+```bash
+docker compose up -d --build
+```
+
+首次启动时 `agent` 容器会自动通过 `mise` 拉取最新版 `oh-my-pi` 并启动 Unix Socket 服务，`bot` 会在 `agent` 健康检查通过后自动启动。
+
+### 3. 模型认证与日常运维
+
+```bash
+# 方式 A：在 .env.agent 中配置 ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY 等并重启 agent
+docker compose up -d agent
+
+# 方式 B：直接进入 agent 容器交互式配置/登录（凭据自动持久化到 agent_home 卷）
+docker compose exec -it agent omp --profile omp-qq-bot
+
+# 升级 omp（零镜像重建，新会话自动生效；遇 GitHub API 限流可临时加 -e GITHUB_TOKEN=...）
+docker compose exec agent mise upgrade oh-my-pi
+
+# 查看日志
+docker compose logs -f bot agent
+```
+
+> **提示**：如服务器上还跑有内网敏感服务，可在宿主机防火墙限制 `agent` 容器网桥访问私网网段与云厂商元数据地址（`169.254.169.254`）。
+
 ## 聊天命令
 
 在私聊中直接发送，或在群聊中 `@机器人 <命令>`：
@@ -107,24 +149,27 @@ bun run dev
 
 ### OMP 进程配置
 
-| 变量             | 默认值                       | 说明                                                                  |
-| ---------------- | ---------------------------- | --------------------------------------------------------------------- |
-| `OMP_BINARY`     | `omp`                        | OMP 可执行文件路径或命令名                                            |
-| `OMP_RPC_MODE`   | `rpc-ui`                     | RPC 启动模式（`rpc-ui` 或 `rpc`）                                     |
-| `OMP_NO_UI`      | `true`                       | 是否附加 `--no-ui`（配合 `rpc-ui` 仅启用工具 UI，保持扩展与审批无头） |
-| `OMP_PROFILE`    | `""`                         | 指定 OMP Profile（如 `omp-qq-bot`）                                   |
-| `OMP_EXTRA_ARGS` | `""`                         | 附加给 OMP 的额外 CLI 参数                                            |
-| `OMP_ENV_DENY`   | `QQ_APP_ID,QQ_CLIENT_SECRET` | 启动 OMP 子进程时剥离的环境变量名列表                                 |
+| 变量                 | 默认值                       | 说明                                                                                |
+| -------------------- | ---------------------------- | ----------------------------------------------------------------------------------- |
+| `OMP_BINARY`         | `omp`                        | OMP 可执行文件路径或命令名（本地直拉模式生效）                                      |
+| `OMP_SPAWNER_SOCKET` | `""`                         | 可选，远程 `omp-spawner` Unix Socket 路径（双容器隔离部署时启用，留空走本地子进程） |
+| `OMP_RPC_MODE`       | `rpc-ui`                     | RPC 启动模式（`rpc-ui` 或 `rpc`）                                                   |
+| `OMP_NO_UI`          | `true`                       | 是否附加 `--no-ui`（配合 `rpc-ui` 仅启用工具 UI，保持扩展与审批无头）               |
+| `OMP_PROFILE`        | `""`                         | 指定 OMP Profile（如 `omp-qq-bot`）                                                 |
+| `OMP_EXTRA_ARGS`     | `""`                         | 附加给 OMP 的额外 CLI 参数                                                          |
+| `OMP_ENV_DENY`       | `QQ_APP_ID,QQ_CLIENT_SECRET` | 启动本地 OMP 子进程时剥离的环境变量名列表                                           |
 
 ### 存储与工作池
 
-| 变量                   | 默认值         | 说明                                                  |
-| ---------------------- | -------------- | ----------------------------------------------------- |
-| `DATA_DIR`             | `./data`       | SQLite 数据库与附件缓存目录                           |
-| `WORKSPACE_ROOT`       | `./workspaces` | 默认会话工作区根目录                                  |
-| `MAX_WORKERS`          | `8`            | 允许同时存活的 OMP 进程上限（超限时淘汰最久空闲会话） |
-| `QUEUE_CAPACITY`       | `16`           | 单会话待执行任务队列上限                              |
-| `IDLE_TIMEOUT_SECONDS` | `1800`         | 空闲 OMP 进程自动回收时间（秒，`0` 禁用）             |
+| 变量                       | 默认值                          | 说明                                                           |
+| -------------------------- | ------------------------------- | -------------------------------------------------------------- |
+| `DATA_DIR`                 | `./data`                        | SQLite 数据库与出站媒体快照目录                                |
+| `INBOUND_DIR`              | `${DATA_DIR}/attachments/inbox` | 可选，独立入站附件目录（容器部署中可单独以只读挂载给 `agent`） |
+| `WORKSPACE_ROOT`           | `./workspaces`                  | 默认会话工作区根目录                                           |
+| `WORKSPACE_ALLOW_ANY_PATH` | `true`                          | 设为 `false` 时限制 `/new` 只能在 `WORKSPACE_ROOT` 内创建会话  |
+| `MAX_WORKERS`              | `8`                             | 允许同时存活的 OMP 进程上限（超限时淘汰最久空闲会话）          |
+| `QUEUE_CAPACITY`           | `16`                            | 单会话待执行任务队列上限                                       |
+| `IDLE_TIMEOUT_SECONDS`     | `1800`                          | 空闲 OMP 进程自动回收时间（秒，`0` 禁用）                      |
 
 ### 入站/出站媒体附件
 
@@ -183,17 +228,22 @@ src/
 ├── media/
 │   └── inbound.ts        # 入站附件鉴权下载、Bun.Image 缩放与清理
 ├── omp/
-│   ├── protocol.ts       # OMP RPC v2 协议帧、Host Tool 与 Extension UI Schema
-│   ├── frame-decoder.ts  # 严格 JSONL + rpc_chunk 分片重组器
-│   └── client.ts         # OMP 子进程生命周期与 RPC 客户端
+│   ├── protocol.ts         # OMP RPC v2 协议帧、Host Tool 与 Extension UI Schema
+│   ├── frame-decoder.ts    # 严格 JSONL + rpc_chunk 分片重组器
+│   ├── spawner-protocol.ts # 跨容器 Unix Socket 二进制帧协议
+│   ├── spawner-server.ts   # agent 侧独立可编译的 Unix Socket spawner 服务端
+│   ├── spawner-client.ts   # bot 侧 Unix Socket 进程传输层客户端
+│   └── client.ts           # OMP 子进程/远程 spawner 生命周期与 RPC 客户端
 └── bridge/
-    ├── commands.ts       # 桥接斜杠命令解析
-    ├── chunker.ts        # Markdown 围栏安全分片器
-    ├── interactive.ts    # HTML <form> 解析与逐题交互状态机
-    ├── delivery.ts       # Outbox 投递与交互卡片发送
-    ├── worker.ts         # 每会话串行 Actor、Host Tool 与对话编排
-    └── router.ts         # ACL 鉴权与 msg_id 去重路由
-test/                     # 单元测试与 OMP 集成测试
+    ├── commands.ts         # 桥接斜杠命令解析
+    ├── chunker.ts          # Markdown 围栏安全分片器
+    ├── interactive.ts      # HTML <form> 解析与逐题交互状态机
+    ├── delivery.ts         # Outbox 投递与交互卡片发送
+    ├── worker.ts           # 每会话串行 Actor、Host Tool 与对话编排
+    └── router.ts           # ACL 鉴权与 msg_id 去重路由
+docker/                     # 双容器隔离部署（Bot: oven/bun:1.5.0-slim, Agent: fedora:45 + git + mise）
+compose.yaml                # 双容器 + Unix Socket 桥接编排
+test/                       # 单元测试与 OMP 集成测试
 ```
 
 ## 待办事项

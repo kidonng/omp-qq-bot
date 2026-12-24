@@ -24,6 +24,7 @@ export interface AppConfigShape {
   };
   readonly omp: {
     readonly binary: string;
+    readonly spawnerSocket: Option.Option<string>;
     readonly rpcMode: "rpc" | "rpc-ui";
     readonly noUi: boolean;
     readonly profile: Option.Option<string>;
@@ -33,7 +34,9 @@ export interface AppConfigShape {
   readonly storage: {
     readonly dataDir: string;
     readonly dbPath: string;
+    readonly inboundDir: string;
     readonly workspaceRoot: string;
+    readonly workspaceAllowAnyPath: boolean;
   };
   readonly worker: {
     readonly maxWorkers: number;
@@ -151,6 +154,9 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
       const binary = (yield* Config.String("OMP_BINARY").pipe(
         Config.withDefault("omp"),
       )).trim();
+      const spawnerSocketRaw = (yield* Config.String("OMP_SPAWNER_SOCKET").pipe(
+        Config.withDefault(""),
+      )).trim();
       const rpcModeRaw = (yield* Config.String("OMP_RPC_MODE").pipe(
         Config.withDefault("rpc-ui"),
       ))
@@ -173,9 +179,15 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
       const dataDirRaw = (yield* Config.String("DATA_DIR").pipe(
         Config.withDefault("./data"),
       )).trim();
+      const inboundDirRaw = (yield* Config.String("INBOUND_DIR").pipe(
+        Config.withDefault(""),
+      )).trim();
       const workspaceRootRaw = (yield* Config.String("WORKSPACE_ROOT").pipe(
         Config.withDefault("./workspaces"),
       )).trim();
+      const workspaceAllowAnyPath = yield* Config.Boolean(
+        "WORKSPACE_ALLOW_ANY_PATH",
+      ).pipe(Config.withDefault(true));
 
       const maxWorkers = Math.max(
         1,
@@ -282,6 +294,10 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
       );
 
       const dataDir = path.resolve(dataDirRaw);
+      const inboundDir =
+        inboundDirRaw.length > 0
+          ? path.resolve(inboundDirRaw)
+          : path.join(dataDir, "attachments", "inbox");
       const workspaceRoot = path.resolve(workspaceRootRaw);
 
       return AppConfig.of({
@@ -299,6 +315,10 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
         },
         omp: {
           binary,
+          spawnerSocket:
+            spawnerSocketRaw.length > 0
+              ? Option.some(path.resolve(spawnerSocketRaw))
+              : Option.none(),
           rpcMode,
           noUi,
           profile:
@@ -309,7 +329,9 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
         storage: {
           dataDir,
           dbPath: path.join(dataDir, "omp-qq-bot.db"),
+          inboundDir,
           workspaceRoot,
+          workspaceAllowAnyPath,
         },
         worker: {
           maxWorkers,

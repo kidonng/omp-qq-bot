@@ -32,9 +32,14 @@ import {
   type RpcResponse,
   RpcResponseSchema,
 } from "./protocol.ts";
+import {
+  type OmpProcessTransport,
+  spawnSocketProcessTransport,
+} from "./spawner-client.ts";
 
 export interface SpawnOmpOptions {
   readonly binary: string;
+  readonly spawnerSocket?: Option.Option<string>;
   readonly rpcMode?: "rpc" | "rpc-ui";
   readonly noUi?: boolean;
   readonly profile: Option.Option<string>;
@@ -158,31 +163,43 @@ export const spawnOmpClient = Effect.fn("OmpClient.spawn")(function* (
   OmpRpcError,
   ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
 > {
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const args = buildOmpArgs(options);
-  const env = buildFilteredEnv(options.envDeny);
+  const spawnerSocket = options.spawnerSocket ?? Option.none();
 
-  yield* Effect.logInfo(
-    `Spawning OMP RPC process (cwd=${options.cwd}, profile=${Option.getOrElse(options.profile, () => "default")})`,
-  );
-
-  const handle = yield* spawner
-    .spawn(
-      ChildProcess.make(options.binary, args, {
-        cwd: options.cwd,
-        env,
-        extendEnv: false,
-      }),
-    )
-    .pipe(
-      Effect.mapError(
-        (cause) =>
-          new OmpRpcError({
-            message: `Failed to spawn OMP binary "${options.binary}": ${String(cause)}`,
-            cause,
-          }),
-      ),
+  let handle: OmpProcessTransport;
+  if (Option.isSome(spawnerSocket)) {
+    yield* Effect.logInfo(
+      `Spawning remote OMP RPC process via ${spawnerSocket.value} (cwd=${options.cwd}, profile=${Option.getOrElse(options.profile, () => "default")})`,
     );
+    handle = yield* spawnSocketProcessTransport({
+      socketPath: spawnerSocket.value,
+      args,
+      cwd: options.cwd,
+    });
+  } else {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const env = buildFilteredEnv(options.envDeny);
+    yield* Effect.logInfo(
+      `Spawning OMP RPC process (cwd=${options.cwd}, profile=${Option.getOrElse(options.profile, () => "default")})`,
+    );
+    handle = yield* spawner
+      .spawn(
+        ChildProcess.make(options.binary, args, {
+          cwd: options.cwd,
+          env,
+          extendEnv: false,
+        }),
+      )
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new OmpRpcError({
+              message: `Failed to spawn OMP binary "${options.binary}": ${String(cause)}`,
+              cause,
+            }),
+        ),
+      );
+  }
 
   const stdinQueue = yield* Queue.unbounded<Uint8Array, Cause.Done>();
   const eventPubSub = yield* PubSub.unbounded<OmpEventFrame>();
@@ -339,6 +356,11 @@ export const spawnOmpClient = Effect.fn("OmpClient.spawn")(function* (
           Effect.timeoutOption(Duration.seconds(3)),
           Effect.map(Option.getOrNull),
           Effect.catch(() => Effect.succeed(null)),
+        );
+        // Allow stderr fiber a brief moment to finish draining final diagnostic lines.
+        yield* Fiber.await(stderrFiber).pipe(
+          Effect.timeoutOption(Duration.millis(500)),
+          Effect.ignore,
         );
         const preNotice = yield* Ref.get(preReadyNoticeRef);
         const stderrTail = yield* Ref.get(stderrTailRef);

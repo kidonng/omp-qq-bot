@@ -247,29 +247,89 @@ const sanitizeWorkspaceName = (raw: string): string => {
   return cleaned.length > 0 ? cleaned : "default";
 };
 
-const resolveWorkspacePath = (
+const resolveCanonicalPath = Effect.fn("WorkerManager.resolveCanonicalPath")(
+  function* (fs: FileSystem.FileSystem, path: Path.Path, rawPath: string) {
+    let probe = path.resolve(rawPath);
+    const trailing: Array<string> = [];
+    while (true) {
+      const realRes = yield* fs.realPath(probe).pipe(Effect.result);
+      if (Result.isSuccess(realRes)) {
+        return trailing.length > 0
+          ? path.resolve(realRes.success, ...trailing.reverse())
+          : realRes.success;
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) {
+        return path.resolve(rawPath);
+      }
+      trailing.push(path.basename(probe));
+      probe = parent;
+    }
+  },
+);
+
+export const resolveWorkspacePath = Effect.fn(
+  "WorkerManager.resolveWorkspacePath",
+)(function* (
+  fs: FileSystem.FileSystem,
   path: Path.Path,
   homeDir: Option.Option<string>,
   workspaceRoot: string,
+  allowAnyPath: boolean,
   target: string | null,
   fallbackDir: string | null,
   chatKey: string,
-): string => {
+): Effect.fn.Return<string, string> {
+  const defaultDir = path.resolve(
+    workspaceRoot,
+    sanitizeWorkspaceName(chatKey),
+  );
+  let candidate: string;
+
   if (target !== null) {
-    if (path.isAbsolute(target)) {
-      return path.resolve(target);
-    }
-    if (target.startsWith("~/")) {
+    const trimmed = target.trim();
+    if (trimmed.length === 0) {
+      candidate = fallbackDir !== null ? path.resolve(fallbackDir) : defaultDir;
+    } else if (path.isAbsolute(trimmed)) {
+      candidate = path.resolve(trimmed);
+    } else if (trimmed === "~" || trimmed.startsWith("~/")) {
       const home = Option.getOrElse(homeDir, () => workspaceRoot);
-      return path.resolve(path.join(home, target.slice(2)));
+      candidate =
+        trimmed === "~"
+          ? path.resolve(home)
+          : path.resolve(path.join(home, trimmed.slice(2)));
+    } else if (!allowAnyPath) {
+      candidate = path.resolve(workspaceRoot, trimmed);
+    } else {
+      candidate = path.resolve(workspaceRoot, sanitizeWorkspaceName(trimmed));
     }
-    return path.resolve(workspaceRoot, sanitizeWorkspaceName(target));
+  } else if (fallbackDir !== null) {
+    candidate = path.resolve(fallbackDir);
+  } else {
+    candidate = defaultDir;
   }
-  if (fallbackDir !== null) {
-    return fallbackDir;
+
+  if (allowAnyPath) {
+    return candidate;
   }
-  return path.resolve(workspaceRoot, sanitizeWorkspaceName(chatKey));
-};
+
+  const canonicalRoot = yield* resolveCanonicalPath(fs, path, workspaceRoot);
+  const canonicalCandidate = yield* resolveCanonicalPath(fs, path, candidate);
+  const insideRoot =
+    canonicalCandidate === canonicalRoot ||
+    canonicalCandidate.startsWith(`${canonicalRoot}${path.sep}`);
+
+  if (!insideRoot) {
+    if (target === null) {
+      return yield* resolveCanonicalPath(fs, path, defaultDir);
+    }
+    return yield* Effect.fail(
+      `工作区路径安全边界拒绝访问：${target} 仅允许在工作区根目录内创建会话（如需放开请设置 WORKSPACE_ALLOW_ANY_PATH=true）。`,
+    );
+  }
+
+  return canonicalCandidate;
+});
 
 const parseMediaKindArg = (value: unknown): MediaKind => {
   if (
@@ -464,6 +524,7 @@ export class WorkerManager extends Context.Service<
         const scope = yield* Scope.make();
         const clientResult = yield* spawnOmpClient({
           binary: config.omp.binary,
+          spawnerSocket: config.omp.spawnerSocket,
           rpcMode: config.omp.rpcMode,
           noUi: config.omp.noUi,
           profile: config.omp.profile,
@@ -568,13 +629,17 @@ export class WorkerManager extends Context.Service<
             state.binding !== null && state.binding.status === "open";
           const cwd = isOpen
             ? state.binding!.workspace_dir
-            : resolveWorkspacePath(
+            : yield* resolveWorkspacePath(
+                fs,
                 path,
                 homeDir,
                 config.storage.workspaceRoot,
+                config.storage.workspaceAllowAnyPath,
                 null,
                 state.binding?.workspace_dir ?? null,
                 state.chatKey,
+              ).pipe(
+                Effect.mapError((message) => new OmpRpcError({ message })),
               );
           const resumeId = isOpen ? state.binding!.session_id : null;
           const runtime = yield* attachRuntime(state, cwd, resumeId);
@@ -1593,14 +1658,21 @@ export class WorkerManager extends Context.Service<
               }
             }
 
-            const targetDir = resolveWorkspacePath(
+            const targetDirRes = yield* resolveWorkspacePath(
+              fs,
               path,
               homeDir,
               config.storage.workspaceRoot,
+              config.storage.workspaceAllowAnyPath,
               parsed.target,
               state.binding?.workspace_dir ?? null,
               state.chatKey,
-            );
+            ).pipe(Effect.result);
+            if (Result.isFailure(targetDirRes)) {
+              yield* reply(state, msg.msgId, `❌ ${targetDirRes.failure}`);
+              return;
+            }
+            const targetDir = targetDirRes.success;
 
             if (state.runtime !== null && state.runtime.cwd === targetDir) {
               const alive = yield* state.runtime.client.isAlive;
@@ -1672,16 +1744,33 @@ export class WorkerManager extends Context.Service<
               return;
             }
 
-            const cwd =
-              state.binding?.workspace_dir ??
-              resolveWorkspacePath(
-                path,
-                homeDir,
-                config.storage.workspaceRoot,
-                null,
-                null,
-                state.chatKey,
-              );
+            const cwdRes =
+              state.binding !== null
+                ? yield* resolveWorkspacePath(
+                    fs,
+                    path,
+                    homeDir,
+                    config.storage.workspaceRoot,
+                    config.storage.workspaceAllowAnyPath,
+                    null,
+                    state.binding.workspace_dir,
+                    state.chatKey,
+                  ).pipe(Effect.result)
+                : yield* resolveWorkspacePath(
+                    fs,
+                    path,
+                    homeDir,
+                    config.storage.workspaceRoot,
+                    config.storage.workspaceAllowAnyPath,
+                    null,
+                    null,
+                    state.chatKey,
+                  ).pipe(Effect.result);
+            if (Result.isFailure(cwdRes)) {
+              yield* reply(state, msg.msgId, `❌ ${cwdRes.failure}`);
+              return;
+            }
+            const cwd = cwdRes.success;
 
             const runtimeRes = yield* attachRuntime(state, cwd, null).pipe(
               Effect.result,

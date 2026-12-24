@@ -1,0 +1,56 @@
+# Stage 1: Compile standalone omp-spawner binary (no system Bun required in agent image)
+FROM oven/bun:1.5.0-slim AS spawner-builder
+
+WORKDIR /build
+COPY package.json bun.lock tsconfig.json ./
+RUN bun install --frozen-lockfile --production
+COPY src/omp/spawner-protocol.ts src/omp/spawner-server.ts ./src/omp/
+RUN mkdir -p /out \
+    && bun build --compile src/omp/spawner-server.ts --outfile /out/omp-spawner
+
+# Stage 2: Official mise static binary
+FROM jdxcode/mise:latest AS mise-bin
+
+# Stage 3: Fedora 45 sandboxed agent runtime (git + mise; omp installed in user space via mise)
+FROM fedora:45
+
+RUN dnf install -y --setopt=install_weak_deps=False \
+        bash \
+        ca-certificates \
+        curl \
+        findutils \
+        git \
+        gzip \
+        libstdc++ \
+        procps-ng \
+        shadow-utils \
+        tar \
+        unzip \
+        which \
+        xz \
+        zstd \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf /var/cache/libdnf5
+
+COPY --from=mise-bin /usr/local/bin/mise /usr/local/bin/mise
+COPY --from=spawner-builder /out/omp-spawner /usr/local/libexec/omp-spawner
+COPY docker/agent-entrypoint.sh /usr/local/bin/agent-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/mise /usr/local/libexec/omp-spawner /usr/local/bin/agent-entrypoint.sh
+
+# Align UID/GID 1000 with the `bun` user in the bot container for shared volume permissions.
+RUN groupadd -g 1000 agent \
+    && useradd -u 1000 -g 1000 -m -s /bin/bash agent \
+    && mkdir -p /srv/workspaces /srv/inbox /run/omp-bridge \
+    && chown -R agent:agent /home/agent /srv/workspaces /srv/inbox /run/omp-bridge \
+    && chmod 0750 /run/omp-bridge
+
+USER agent
+WORKDIR /srv/workspaces
+
+ENV HOME=/home/agent \
+    MISE_DATA_DIR=/home/agent/.local/share/mise \
+    MISE_CONFIG_DIR=/home/agent/.config/mise \
+    MISE_CACHE_DIR=/home/agent/.cache/mise \
+    PATH="/home/agent/.local/share/mise/shims:/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+ENTRYPOINT ["/usr/local/bin/agent-entrypoint.sh"]

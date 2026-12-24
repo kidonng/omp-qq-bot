@@ -87,7 +87,7 @@ const program = Effect.gen(function* () {
   const router = yield* BridgeRouter;
 
   yield* Effect.logInfo(
-    `Starting omp-qq-bot (appId=${config.qq.appId}, profile=${Option.getOrElse(config.omp.profile, () => "default")}, rpcMode=${config.omp.rpcMode}, noUi=${config.omp.noUi}, markdown=${config.qq.markdownSupport}, inlineKeyboard=${config.qq.inlineKeyboard}, allowedUsers=${config.qq.allowedUsers.size}, allowedGroups=${config.qq.allowedGroups.size}, allowedGroupMembers=${config.qq.allowedGroupMembers.size})`,
+    `Starting omp-qq-bot (appId=${config.qq.appId}, profile=${Option.getOrElse(config.omp.profile, () => "default")}, spawnerSocket=${Option.getOrElse(config.omp.spawnerSocket, () => "local")}, rpcMode=${config.omp.rpcMode}, noUi=${config.omp.noUi}, workspaceAllowAnyPath=${config.storage.workspaceAllowAnyPath}, markdown=${config.qq.markdownSupport}, inlineKeyboard=${config.qq.inlineKeyboard}, allowedUsers=${config.qq.allowedUsers.size}, allowedGroups=${config.qq.allowedGroups.size}, allowedGroupMembers=${config.qq.allowedGroupMembers.size})`,
   );
 
   yield* Effect.all([delivery.run, router.run, gateway.run], {
