@@ -27,11 +27,12 @@ import {
   isSessionInvalidCloseCode,
   makeChatKey,
   normalizeAttachment,
+  normalizeGroupContentWithMentions,
+  parseMessageSceneExt,
   parseQQMsgElements,
   QQGatewayError,
   ReadyDataSchema,
   resolveGroupSenderName,
-  stripLeadingAtMention,
 } from "./schema.ts";
 
 const RECONNECT_BACKOFF_SECONDS = [2, 5, 10, 30, 60] as const;
@@ -175,13 +176,20 @@ export class QQGateway extends Context.Service<
             ) {
               return;
             }
+            const { msgIdx, refMsgIdx } = parseMessageSceneExt(
+              msg.message_scene?.ext,
+            );
             const inboundMsg: InboundMessage = {
               chatType: "c2c",
               chatKey: makeChatKey("c2c", msg.author.user_openid),
               targetId: msg.author.user_openid,
               senderId: msg.author.user_openid,
               senderName: null,
+              isBot: false,
+              shouldRespond: true,
               msgId: msg.id,
+              msgIdx,
+              refMsgIdx,
               content,
               timestamp: msg.timestamp ?? "",
               attachments,
@@ -192,18 +200,31 @@ export class QQGateway extends Context.Service<
             return;
           }
 
-          if (eventType === "GROUP_AT_MESSAGE_CREATE") {
+          if (
+            eventType === "GROUP_AT_MESSAGE_CREATE" ||
+            eventType === "GROUP_MESSAGE_CREATE"
+          ) {
             const decoded = yield* decodeGroupAtMessage(data).pipe(
               Effect.option,
             );
             if (decoded._tag === "None") {
               yield* Effect.logWarning(
-                "Ignoring malformed GROUP_AT_MESSAGE_CREATE payload",
+                `Ignoring malformed ${eventType} payload`,
               );
               return;
             }
             const msg = decoded.value;
-            const content = stripLeadingAtMention(msg.content ?? "");
+            const isAtEvent = eventType === "GROUP_AT_MESSAGE_CREATE";
+            const isBotAuthor = msg.author.bot === true;
+            const mentionsBot =
+              isAtEvent ||
+              (msg.mentions?.some((m) => m.is_you === true) ?? false);
+            const shouldRespond = !isBotAuthor && mentionsBot;
+            const content = normalizeGroupContentWithMentions(
+              msg.content ?? "",
+              msg.mentions,
+              isAtEvent,
+            );
             const attachments = (msg.attachments ?? [])
               .map(normalizeAttachment)
               .filter((a): a is InboundAttachment => a !== null);
@@ -211,6 +232,13 @@ export class QQGateway extends Context.Service<
               msg.message_type,
               msg.msg_elements,
             );
+            const scene = parseMessageSceneExt(msg.message_scene?.ext);
+            const fallbackRefIdx =
+              scene.refMsgIdx ??
+              msg.msg_elements?.find(
+                (el) => el.msg_idx !== undefined && el.msg_idx.length > 0,
+              )?.msg_idx ??
+              null;
             if (
               content.length === 0 &&
               attachments.length === 0 &&
@@ -224,7 +252,11 @@ export class QQGateway extends Context.Service<
               targetId: msg.group_openid,
               senderId: msg.author.member_openid,
               senderName: resolveGroupSenderName(msg.author),
+              isBot: isBotAuthor,
+              shouldRespond,
               msgId: msg.id,
+              msgIdx: scene.msgIdx,
+              refMsgIdx: fallbackRefIdx,
               content,
               timestamp: msg.timestamp ?? "",
               attachments,

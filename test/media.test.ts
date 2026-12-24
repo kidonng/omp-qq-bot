@@ -12,6 +12,8 @@ import {
   MEDIA_TYPE_IMAGE,
   MEDIA_TYPE_VIDEO,
   MEDIA_TYPE_VOICE,
+  normalizeGroupContentWithMentions,
+  parseMessageSceneExt,
   parseQQMsgElements,
   resolveGroupSenderName,
 } from "../src/qq/schema.ts";
@@ -95,6 +97,40 @@ describe("group sender nickname prefix", () => {
         "私聊不加前缀",
       ),
     ).toBe("私聊不加前缀");
+  });
+
+  test("extracts msg_idx and ref_msg_idx from message_scene.ext and strips bot mentions", () => {
+    expect(
+      parseMessageSceneExt([
+        "ref_msg_idx=REFIDX_OLD",
+        "msg_idx=REFIDX_NEW",
+        "auth_token=abc",
+      ]),
+    ).toEqual({
+      msgIdx: "REFIDX_NEW",
+      refMsgIdx: "REFIDX_OLD",
+    });
+
+    expect(
+      normalizeGroupContentWithMentions(
+        "<@BOT_ID> 帮我总结 <@USER_2> 刚才的话",
+        [
+          {
+            id: "BOT_ID",
+            member_openid: "BOT_ID",
+            is_you: true,
+            member_nickname: "智乃",
+          },
+          {
+            id: "USER_2",
+            member_openid: "USER_2",
+            is_you: false,
+            member_nickname: "Sakurako",
+          },
+        ],
+        false,
+      ),
+    ).toBe("帮我总结 @Sakurako 刚才的话");
   });
 });
 

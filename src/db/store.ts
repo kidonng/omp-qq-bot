@@ -19,7 +19,23 @@ export class Binding extends Schema.Class<Binding>("omp-qq-bot/db/Binding")({
   session_file: Schema.NullOr(Schema.String),
   status: BindingStatus,
   generation: Schema.Int,
+  last_group_msg_id: Schema.Int,
   updated_at: Schema.Int,
+}) {}
+
+export class GroupMessageRecord extends Schema.Class<GroupMessageRecord>(
+  "omp-qq-bot/db/GroupMessageRecord",
+)({
+  id: Schema.Int,
+  group_openid: Schema.String,
+  msg_id: Schema.String,
+  msg_idx: Schema.NullOr(Schema.String),
+  sender_id: Schema.String,
+  sender_name: Schema.String,
+  is_bot: Schema.Int,
+  content: Schema.String,
+  attachments_json: Schema.NullOr(Schema.String),
+  created_at: Schema.Int,
 }) {}
 
 export class OutboxItem extends Schema.Class<OutboxItem>(
@@ -50,6 +66,27 @@ export interface UpsertBindingInput {
   readonly sessionFile: string | null;
   readonly status: BindingStatus;
   readonly bumpGeneration?: boolean;
+  readonly resetGroupCursor?: boolean;
+}
+
+export interface RecordGroupMessageInput {
+  readonly groupOpenId: string;
+  readonly msgId: string;
+  readonly msgIdx: string | null;
+  readonly senderId: string;
+  readonly senderName: string;
+  readonly isBot: boolean;
+  readonly content: string;
+  readonly attachmentsJson: string | null;
+}
+
+export interface ListGroupMessagesSinceInput {
+  readonly groupOpenId: string;
+  readonly afterId: number;
+  readonly minCreatedAtMs: number;
+  readonly excludeMsgId: string;
+  readonly includeBot: boolean;
+  readonly limit: number;
 }
 
 export interface EnqueueOutboxInput {
@@ -88,6 +125,21 @@ export class BridgeStore extends Context.Service<
       attempts: number,
       error: string,
       terminal: boolean,
+    ): Effect.Effect<void>;
+    recordGroupMessage(
+      input: RecordGroupMessageInput,
+      storeLimit: number,
+    ): Effect.Effect<number>;
+    findGroupMessageByIdx(
+      groupOpenId: string,
+      msgIdx: string,
+    ): Effect.Effect<Option.Option<GroupMessageRecord>>;
+    listGroupMessagesSince(
+      input: ListGroupMessagesSinceInput,
+    ): Effect.Effect<ReadonlyArray<GroupMessageRecord>>;
+    updateBindingGroupCursor(
+      chatKey: string,
+      lastGroupMsgId: number,
     ): Effect.Effect<void>;
   }
 >()("omp-qq-bot/db/BridgeStore") {
@@ -128,6 +180,49 @@ export class BridgeStore extends Context.Service<
         execute: () => sql`SELECT changes() AS count`,
       });
 
+      const findGroupMsgByIdQuery = SqlSchema.findOneOption({
+        Request: Schema.String,
+        Result: InsertedIdRow,
+        execute: (msgId) =>
+          sql`SELECT id FROM group_messages WHERE msg_id = ${msgId}`,
+      });
+
+      const findGroupMsgByIdxQuery = SqlSchema.findOneOption({
+        Request: Schema.Struct({
+          groupOpenId: Schema.String,
+          msgIdx: Schema.String,
+        }),
+        Result: GroupMessageRecord,
+        execute: ({ groupOpenId, msgIdx }) =>
+          sql`SELECT * FROM group_messages WHERE group_openid = ${groupOpenId} AND msg_idx = ${msgIdx} ORDER BY id DESC LIMIT 1`,
+      });
+
+      const listGroupMsgsSinceQuery = SqlSchema.findAll({
+        Request: Schema.Struct({
+          groupOpenId: Schema.String,
+          afterId: Schema.Int,
+          minCreatedAtMs: Schema.Int,
+          excludeMsgId: Schema.String,
+          includeBot: Schema.Int,
+          limit: Schema.Int,
+        }),
+        Result: GroupMessageRecord,
+        execute: (req) =>
+          sql`
+            SELECT * FROM (
+              SELECT * FROM group_messages
+              WHERE group_openid = ${req.groupOpenId}
+                AND id > ${req.afterId}
+                AND created_at >= ${req.minCreatedAtMs}
+                AND msg_id != ${req.excludeMsgId}
+                AND (${req.includeBot} = 1 OR is_bot = 0)
+              ORDER BY id DESC
+              LIMIT ${req.limit}
+            ) sub
+            ORDER BY id ASC
+          `,
+      });
+
       const getBinding = Effect.fn("BridgeStore.getBinding")(
         (chatKey: string) => findBindingQuery(chatKey).pipe(Effect.orDie),
       );
@@ -142,10 +237,14 @@ export class BridgeStore extends Context.Service<
         const nextGeneration = Option.isSome(existing)
           ? existing.value.generation + (input.bumpGeneration ? 1 : 0)
           : 1;
+        const nextCursor =
+          input.resetGroupCursor || Option.isNone(existing)
+            ? 0
+            : existing.value.last_group_msg_id;
 
         yield* sql`
           INSERT INTO bindings (
-            chat_key, chat_type, target_id, workspace_dir, session_id, session_file, status, generation, updated_at
+            chat_key, chat_type, target_id, workspace_dir, session_id, session_file, status, generation, last_group_msg_id, updated_at
           ) VALUES (
             ${input.chatKey},
             ${input.chatType},
@@ -155,6 +254,7 @@ export class BridgeStore extends Context.Service<
             ${input.sessionFile},
             ${input.status},
             ${nextGeneration},
+            ${nextCursor},
             ${now}
           )
           ON CONFLICT(chat_key) DO UPDATE SET
@@ -165,6 +265,7 @@ export class BridgeStore extends Context.Service<
             session_file = excluded.session_file,
             status = excluded.status,
             generation = excluded.generation,
+            last_group_msg_id = excluded.last_group_msg_id,
             updated_at = excluded.updated_at
         `.pipe(Effect.orDie);
 
@@ -177,6 +278,7 @@ export class BridgeStore extends Context.Service<
           session_file: input.sessionFile,
           status: input.status,
           generation: nextGeneration,
+          last_group_msg_id: nextCursor,
           updated_at: now,
         });
       });
@@ -299,6 +401,85 @@ export class BridgeStore extends Context.Service<
           `.pipe(Effect.orDie);
       });
 
+      const recordGroupMessage = Effect.fn("BridgeStore.recordGroupMessage")(
+        function* (input: RecordGroupMessageInput, storeLimit: number) {
+          const now = DateTime.toEpochMillis(yield* DateTime.now);
+          const isBotInt = input.isBot ? 1 : 0;
+          return yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                yield* sql`
+                  INSERT OR IGNORE INTO group_messages (
+                    group_openid, msg_id, msg_idx, sender_id, sender_name, is_bot, content, attachments_json, created_at
+                  ) VALUES (
+                    ${input.groupOpenId},
+                    ${input.msgId},
+                    ${input.msgIdx},
+                    ${input.senderId},
+                    ${input.senderName},
+                    ${isBotInt},
+                    ${input.content},
+                    ${input.attachmentsJson},
+                    ${now}
+                  )
+                `;
+                const rowOpt = yield* findGroupMsgByIdQuery(input.msgId);
+                const rowId = Option.isSome(rowOpt) ? rowOpt.value.id : 0;
+
+                if (storeLimit > 0) {
+                  yield* sql`
+                    DELETE FROM group_messages
+                    WHERE group_openid = ${input.groupOpenId}
+                      AND id NOT IN (
+                        SELECT id FROM group_messages
+                        WHERE group_openid = ${input.groupOpenId}
+                        ORDER BY id DESC
+                        LIMIT ${storeLimit}
+                      )
+                  `;
+                }
+                return rowId;
+              }),
+            )
+            .pipe(Effect.orDie);
+        },
+      );
+
+      const findGroupMessageByIdx = Effect.fn(
+        "BridgeStore.findGroupMessageByIdx",
+      )((groupOpenId: string, msgIdx: string) =>
+        findGroupMsgByIdxQuery({ groupOpenId, msgIdx }).pipe(Effect.orDie),
+      );
+
+      const listGroupMessagesSince = Effect.fn(
+        "BridgeStore.listGroupMessagesSince",
+      )((input: ListGroupMessagesSinceInput) =>
+        listGroupMsgsSinceQuery({
+          groupOpenId: input.groupOpenId,
+          afterId: input.afterId,
+          minCreatedAtMs: input.minCreatedAtMs,
+          excludeMsgId: input.excludeMsgId,
+          includeBot: input.includeBot ? 1 : 0,
+          limit: input.limit,
+        }).pipe(Effect.orDie),
+      );
+
+      const updateBindingGroupCursor = Effect.fn(
+        "BridgeStore.updateBindingGroupCursor",
+      )(function* (chatKey: string, lastGroupMsgId: number) {
+        if (lastGroupMsgId <= 0) {
+          return;
+        }
+        yield* sql`
+          UPDATE bindings
+          SET last_group_msg_id = CASE
+            WHEN last_group_msg_id < ${lastGroupMsgId} THEN ${lastGroupMsgId}
+            ELSE last_group_msg_id
+          END
+          WHERE chat_key = ${chatKey}
+        `.pipe(Effect.orDie);
+      });
+
       return BridgeStore.of({
         getBinding,
         upsertBinding,
@@ -310,6 +491,10 @@ export class BridgeStore extends Context.Service<
         listPendingOutbox,
         markOutboxSent,
         markOutboxAttemptFailed,
+        recordGroupMessage,
+        findGroupMessageByIdx,
+        listGroupMessagesSince,
+        updateBindingGroupCursor,
       });
     }),
   );

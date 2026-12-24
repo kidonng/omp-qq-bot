@@ -550,18 +550,35 @@ export class InboundMediaService extends Context.Service<
               lines.push(...dlNotes, ...placeholderNotes);
             }
             if (lines.length > 0) {
-              recentBlocks.push(lines.join("\n"));
+              const joined = lines.join("\n");
+              const sender = recent.senderName
+                ? sanitizeSenderLabel(recent.senderName)
+                : "";
+              recentBlocks.push(
+                sender.length > 0 ? `- [${sender}]: ${joined}` : joined,
+              );
             }
           }
 
           const sections: Array<string> = [];
 
           if (recentBlocks.length > 0) {
-            const recentJoined = recentBlocks
-              .map((b, i) => `(${i + 1}) ${b}`)
-              .join("\n\n");
+            const hasAttributed = msg.recentMessages.some(
+              (r) =>
+                r.senderName !== undefined &&
+                r.senderName !== null &&
+                r.senderName.length > 0,
+            );
+            const recentJoined = hasAttributed
+              ? recentBlocks.join("\n")
+              : recentBlocks.map((b, i) => `(${i + 1}) ${b}`).join("\n\n");
+            const maxChars = config.groupContext.maxChars;
+            const clipped =
+              recentJoined.length > maxChars
+                ? recentJoined.slice(recentJoined.length - maxChars)
+                : recentJoined;
             sections.push(
-              `[Recent group messages (background context)]:\n${recentJoined.slice(0, 6000)}`,
+              `[Recent group messages (background context)]:\n${clipped}`,
             );
           }
 
@@ -574,7 +591,14 @@ export class InboundMediaService extends Context.Service<
               quotedLines.push(note);
             }
             if (quotedLines.length > 0) {
-              sections.push(`[Quoted message]:\n${quotedLines.join("\n")}`);
+              const quoteSender = msg.quoted.senderName
+                ? sanitizeSenderLabel(msg.quoted.senderName)
+                : "";
+              const quoteHeader =
+                quoteSender.length > 0
+                  ? `[Quoted message from ${quoteSender}]:`
+                  : "[Quoted message]:";
+              sections.push(`${quoteHeader}\n${quotedLines.join("\n")}`);
             }
           }
 

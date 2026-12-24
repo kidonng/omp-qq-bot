@@ -141,8 +141,25 @@ export const QQAttachmentSchema = Schema.Struct({
 });
 export type QQAttachment = (typeof QQAttachmentSchema)["Type"];
 
+export const QQMentionSchema = Schema.Struct({
+  id: Schema.optional(Schema.String),
+  member_openid: Schema.optional(Schema.String),
+  member_nickname: Schema.optional(Schema.String),
+  username: Schema.optional(Schema.String),
+  is_you: Schema.optional(Schema.Boolean),
+  bot: Schema.optional(Schema.Boolean),
+  scope: Schema.optional(Schema.String),
+});
+export type QQMention = (typeof QQMentionSchema)["Type"];
+
+export const QQMessageSceneSchema = Schema.Struct({
+  ext: Schema.optional(Schema.Array(Schema.String)),
+  source: Schema.optional(Schema.String),
+});
+
 export const QQMsgElementSchema = Schema.Struct({
   content: Schema.optional(Schema.String),
+  msg_idx: Schema.optional(Schema.String),
   attachments: Schema.optional(Schema.Array(QQAttachmentSchema)),
 });
 
@@ -155,6 +172,7 @@ export const C2CMessageEventSchema = Schema.Struct({
     Schema.Union([Schema.Number, Schema.NumberFromString]),
   ),
   msg_elements: Schema.optional(Schema.Array(QQMsgElementSchema)),
+  message_scene: Schema.optional(QQMessageSceneSchema),
   author: Schema.Struct({
     user_openid: Schema.NonEmptyString,
   }),
@@ -166,14 +184,17 @@ export const GroupAtMessageEventSchema = Schema.Struct({
   timestamp: Schema.optional(Schema.String),
   group_openid: Schema.NonEmptyString,
   attachments: Schema.optional(Schema.Array(QQAttachmentSchema)),
+  mentions: Schema.optional(Schema.Array(QQMentionSchema)),
   message_type: Schema.optional(
     Schema.Union([Schema.Number, Schema.NumberFromString]),
   ),
   msg_elements: Schema.optional(Schema.Array(QQMsgElementSchema)),
+  message_scene: Schema.optional(QQMessageSceneSchema),
   author: Schema.Struct({
     member_openid: Schema.NonEmptyString,
     member_nickname: Schema.optional(Schema.String),
     username: Schema.optional(Schema.String),
+    bot: Schema.optional(Schema.Boolean),
   }),
 });
 
@@ -188,11 +209,13 @@ export interface InboundAttachment {
 export interface QuotedContext {
   readonly text: string;
   readonly attachments: ReadonlyArray<InboundAttachment>;
+  readonly senderName?: string | null;
 }
 
 export interface RecentContextMessage {
   readonly text: string;
   readonly attachments: ReadonlyArray<InboundAttachment>;
+  readonly senderName?: string | null;
 }
 
 export interface InboundMessage {
@@ -201,13 +224,63 @@ export interface InboundMessage {
   readonly targetId: string;
   readonly senderId: string;
   readonly senderName: string | null;
+  readonly isBot: boolean;
+  readonly shouldRespond: boolean;
   readonly msgId: string;
+  readonly msgIdx: string | null;
+  readonly refMsgIdx: string | null;
   readonly content: string;
   readonly timestamp: string;
   readonly attachments: ReadonlyArray<InboundAttachment>;
   readonly quoted: QuotedContext | null;
   readonly recentMessages: ReadonlyArray<RecentContextMessage>;
 }
+
+export const parseMessageSceneExt = (
+  ext: ReadonlyArray<string> | undefined,
+): { readonly msgIdx: string | null; readonly refMsgIdx: string | null } => {
+  let msgIdx: string | null = null;
+  let refMsgIdx: string | null = null;
+  if (ext === undefined) {
+    return { msgIdx, refMsgIdx };
+  }
+  for (const item of ext) {
+    if (item.startsWith("msg_idx=")) {
+      const value = item.slice("msg_idx=".length).trim();
+      if (value.length > 0) msgIdx = value;
+    } else if (item.startsWith("ref_msg_idx=")) {
+      const value = item.slice("ref_msg_idx=".length).trim();
+      if (value.length > 0) refMsgIdx = value;
+    }
+  }
+  return { msgIdx, refMsgIdx };
+};
+
+export const normalizeGroupContentWithMentions = (
+  raw: string,
+  mentions: ReadonlyArray<QQMention> | undefined,
+  stripPlainLeadingAt: boolean,
+): string => {
+  let text = raw.trim();
+  if (mentions !== undefined && mentions.length > 0) {
+    for (const m of mentions) {
+      const ids = new Set<string>();
+      if (m.id) ids.add(m.id);
+      if (m.member_openid) ids.add(m.member_openid);
+      const replacement = m.is_you
+        ? ""
+        : `@${resolveGroupSenderName(m) ?? m.member_openid?.slice(0, 8) ?? "member"}`;
+      for (const id of ids) {
+        text = text.replaceAll(`<@${id}>`, replacement);
+      }
+    }
+  }
+  text = text.trim();
+  if (stripPlainLeadingAt) {
+    text = stripLeadingAtMention(text);
+  }
+  return text.trim();
+};
 
 export const resolveGroupSenderName = (author: {
   readonly member_nickname?: string;

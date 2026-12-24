@@ -28,7 +28,11 @@ const makeMsg = (overrides: Partial<InboundMessage>): InboundMessage => ({
   targetId: "user-1",
   senderId: "user-1",
   senderName: null,
+  isBot: false,
+  shouldRespond: true,
   msgId: "msg-1",
+  msgIdx: null,
+  refMsgIdx: null,
   content: "hello",
   timestamp: "",
   attachments: [],
@@ -168,6 +172,118 @@ describe("BridgeStore (SQLite)", () => {
         yield* store.markOutboxSent(outboxId);
         const pending3 = yield* store.listPendingOutbox(10);
         expect(pending3.length).toBe(0);
+
+        // Group message sliding window, msg_idx lookup, pruning, and incremental cursor
+        const id1 = yield* store.recordGroupMessage(
+          {
+            groupOpenId: "g1",
+            msgId: "gm1",
+            msgIdx: "REFIDX_1",
+            senderId: "u1",
+            senderName: "Sakurako",
+            isBot: false,
+            content: "来自樱子的消息",
+            attachmentsJson: null,
+          },
+          3,
+        );
+        const id2 = yield* store.recordGroupMessage(
+          {
+            groupOpenId: "g1",
+            msgId: "gm2",
+            msgIdx: "REFIDX_2",
+            senderId: "__bot__",
+            senderName: "Bot",
+            isBot: true,
+            content: "机器人回复",
+            attachmentsJson: null,
+          },
+          3,
+        );
+        const id3 = yield* store.recordGroupMessage(
+          {
+            groupOpenId: "g1",
+            msgId: "gm3",
+            msgIdx: "REFIDX_3",
+            senderId: "u2",
+            senderName: "Kid",
+            isBot: false,
+            content: "引用樱子",
+            attachmentsJson: null,
+          },
+          3,
+        );
+
+        // Deduplicate on same msg_id
+        const id1Dup = yield* store.recordGroupMessage(
+          {
+            groupOpenId: "g1",
+            msgId: "gm1",
+            msgIdx: "REFIDX_1",
+            senderId: "u1",
+            senderName: "Sakurako",
+            isBot: false,
+            content: "来自樱子的消息",
+            attachmentsJson: null,
+          },
+          3,
+        );
+        expect(id1Dup).toBe(id1);
+
+        // Quote lookup by msg_idx recovers speaker
+        const foundRef = yield* store.findGroupMessageByIdx("g1", "REFIDX_1");
+        expect(Option.isSome(foundRef)).toBe(true);
+        if (Option.isSome(foundRef)) {
+          expect(foundRef.value.sender_name).toBe("Sakurako");
+          expect(foundRef.value.content).toBe("来自樱子的消息");
+        }
+
+        // Incremental list excluding bot and triggering msg
+        const since0 = yield* store.listGroupMessagesSince({
+          groupOpenId: "g1",
+          afterId: 0,
+          minCreatedAtMs: 0,
+          excludeMsgId: "gm3",
+          includeBot: true,
+          limit: 10,
+        });
+        expect(since0.map((r) => r.msg_id)).toEqual(["gm1", "gm2"]);
+
+        const sinceId1NoBot = yield* store.listGroupMessagesSince({
+          groupOpenId: "g1",
+          afterId: id1,
+          minCreatedAtMs: 0,
+          excludeMsgId: "none",
+          includeBot: false,
+          limit: 10,
+        });
+        expect(sinceId1NoBot.map((r) => r.msg_id)).toEqual(["gm3"]);
+
+        // Watermark cursor update on binding
+        yield* store.updateBindingGroupCursor("group:g1", id3);
+        const reloaded = yield* store.getBinding("group:g1");
+        expect(Option.isSome(reloaded)).toBe(true);
+        if (Option.isSome(reloaded)) {
+          expect(reloaded.value.last_group_msg_id).toBe(id3);
+        }
+
+        // Store limit pruning (limit=3, adding 4th evicts gm1)
+        const id4 = yield* store.recordGroupMessage(
+          {
+            groupOpenId: "g1",
+            msgId: "gm4",
+            msgIdx: "REFIDX_4",
+            senderId: "u2",
+            senderName: "Kid",
+            isBot: false,
+            content: "第四条",
+            attachmentsJson: null,
+          },
+          3,
+        );
+        expect(id4).toBeGreaterThan(id2);
+        const evicted = yield* store.findGroupMessageByIdx("g1", "REFIDX_1");
+        expect(Option.isNone(evicted)).toBe(true);
       }).pipe(Effect.provide(testLayer)),
     );
   });

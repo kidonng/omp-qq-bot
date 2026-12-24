@@ -17,7 +17,7 @@ import {
   type EnqueueOutboxInput,
   type OutboxItem,
 } from "../db/store.ts";
-import { QQRest } from "../qq/rest.ts";
+import { QQRest, type SendMessageResult } from "../qq/rest.ts";
 import {
   type QQApiError,
   type QQAuthError,
@@ -177,14 +177,14 @@ export class DeliveryService extends Context.Service<
           replyToMsgId: string | null,
           chunk: string,
           label: string,
-        ): Effect.fn.Return<void, QQApiError | QQAuthError> {
+        ): Effect.fn.Return<SendMessageResult, QQApiError | QQAuthError> {
           const seqKey = replyToMsgId ?? targetId;
           const markdown = config.qq.markdownSupport;
 
           const attemptSend = (msgId: string | null, useMarkdown: boolean) =>
             Effect.gen(function* () {
               const msgSeq = yield* nextMsgSeq(seqKey);
-              yield* rest.sendMessage({
+              return yield* rest.sendMessage({
                 chatType,
                 targetId,
                 content: chunk,
@@ -425,6 +425,22 @@ export class DeliveryService extends Context.Service<
 
         if (Result.isSuccess(result)) {
           yield* store.markOutboxSent(item.id);
+          if (item.chat_type === "group" && config.groupContext.enabled) {
+            const firstId = result.success[0]?.id ?? `bot_outbox_${item.id}`;
+            yield* store.recordGroupMessage(
+              {
+                groupOpenId: item.target_id,
+                msgId: firstId,
+                msgIdx: null,
+                senderId: "__bot__",
+                senderName: "Bot",
+                isBot: true,
+                content: item.content,
+                attachmentsJson: null,
+              },
+              config.groupContext.storeLimit,
+            );
+          }
           yield* Effect.logDebug(
             `Delivered outbox #${item.id} (${chunks.length} chunk(s)) to ${item.chat_key}`,
           );

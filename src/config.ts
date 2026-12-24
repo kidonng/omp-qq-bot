@@ -46,6 +46,13 @@ export interface AppConfigShape {
     readonly outboundAllowAnyPath: boolean;
     readonly outboundSyncMaxBytes: number;
   };
+  readonly groupContext: {
+    readonly enabled: boolean;
+    readonly maxMessages: number;
+    readonly storeLimit: number;
+    readonly maxChars: number;
+    readonly ttlSeconds: number;
+  };
 }
 
 const parseCsvSet = (raw: string): ReadonlySet<string> =>
@@ -222,6 +229,43 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
         ),
       );
 
+      const groupContextEnabled = yield* Config.Boolean(
+        "QQ_GROUP_CONTEXT_ENABLED",
+      ).pipe(Config.withDefault(true));
+      const groupContextMaxMessages = Math.max(
+        1,
+        Math.min(
+          100,
+          yield* Config.Int("QQ_GROUP_CONTEXT_MAX_MESSAGES").pipe(
+            Config.withDefault(20),
+          ),
+        ),
+      );
+      const groupContextStoreLimit = Math.max(
+        groupContextMaxMessages,
+        Math.min(
+          500,
+          yield* Config.Int("QQ_GROUP_CONTEXT_STORE_LIMIT").pipe(
+            Config.withDefault(100),
+          ),
+        ),
+      );
+      const groupContextMaxChars = Math.max(
+        500,
+        Math.min(
+          32_000,
+          yield* Config.Int("QQ_GROUP_CONTEXT_MAX_CHARS").pipe(
+            Config.withDefault(6000),
+          ),
+        ),
+      );
+      const groupContextTtlSeconds = Math.max(
+        60,
+        yield* Config.Int("QQ_GROUP_CONTEXT_TTL_SECONDS").pipe(
+          Config.withDefault(3600),
+        ),
+      );
+
       const dataDir = path.resolve(dataDirRaw);
       const workspaceRoot = path.resolve(workspaceRootRaw);
 
@@ -265,6 +309,13 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
           inboundRetentionDays,
           outboundAllowAnyPath,
           outboundSyncMaxBytes,
+        },
+        groupContext: {
+          enabled: groupContextEnabled,
+          maxMessages: groupContextMaxMessages,
+          storeLimit: groupContextStoreLimit,
+          maxChars: groupContextMaxChars,
+          ttlSeconds: groupContextTtlSeconds,
         },
       });
     }),

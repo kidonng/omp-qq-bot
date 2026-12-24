@@ -41,6 +41,39 @@ export class BridgeRouter extends Context.Service<
       const handleInbound = Effect.fn("BridgeRouter.handleInbound")(function* (
         msg: InboundMessage,
       ) {
+        // Cache every message in allowed groups into the local sliding window
+        // without touching `seen_messages` or spawning OMP.
+        if (
+          msg.chatType === "group" &&
+          config.groupContext.enabled &&
+          config.qq.allowedGroups.has(msg.targetId)
+        ) {
+          const senderLabel =
+            msg.senderName !== null && msg.senderName.length > 0
+              ? msg.senderName
+              : msg.senderId.slice(0, 8);
+          yield* store.recordGroupMessage(
+            {
+              groupOpenId: msg.targetId,
+              msgId: msg.msgId,
+              msgIdx: msg.msgIdx,
+              senderId: msg.senderId,
+              senderName: senderLabel,
+              isBot: msg.isBot,
+              content: msg.content,
+              attachmentsJson:
+                msg.attachments.length > 0
+                  ? JSON.stringify(msg.attachments)
+                  : null,
+            },
+            config.groupContext.storeLimit,
+          );
+        }
+
+        if (!msg.shouldRespond) {
+          return false;
+        }
+
         if (!isAuthorizedMessage(config.qq, msg)) {
           if (msg.chatType === "c2c") {
             yield* Effect.logWarning(

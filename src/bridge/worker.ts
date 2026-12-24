@@ -38,8 +38,11 @@ import {
   PromptResultFrameSchema,
 } from "../omp/protocol.ts";
 import {
+  type InboundAttachment,
   type InboundMessage,
   QQ_UPLOAD_HARD_LIMIT_BYTES,
+  type QuotedContext,
+  type RecentContextMessage,
 } from "../qq/schema.ts";
 import {
   detectMediaFileType,
@@ -241,6 +244,39 @@ const parseMediaKindArg = (value: unknown): MediaKind => {
     return value;
   }
   return "auto";
+};
+
+const parseStoredAttachments = (
+  raw: string | null,
+): ReadonlyArray<InboundAttachment> => {
+  if (raw === null || raw.length === 0) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const result: Array<InboundAttachment> = [];
+    for (const item of parsed) {
+      if (!Predicate.isObject(item)) continue;
+      const obj = item as Record<string, unknown>;
+      if (Predicate.isString(obj.url) && obj.url.length > 0) {
+        result.push({
+          url: obj.url,
+          contentType: Predicate.isString(obj.contentType)
+            ? obj.contentType
+            : "",
+          filename: Predicate.isString(obj.filename) ? obj.filename : "",
+          size: Predicate.isNumber(obj.size) ? obj.size : null,
+          asrReferText: Predicate.isString(obj.asrReferText)
+            ? obj.asrReferText
+            : null,
+        });
+      }
+    }
+    return result;
+  } catch {
+    return [];
+  }
 };
 
 const isHttpUrlString = (value: string): boolean => {
@@ -449,6 +485,7 @@ export class WorkerManager extends Context.Service<
         state: ChatState,
         runtime: AttachedRuntime,
         bumpGeneration = false,
+        resetGroupCursor = false,
       ) {
         const stOpt = yield* runtime.client.getState().pipe(Effect.option);
         const sessionId =
@@ -469,6 +506,7 @@ export class WorkerManager extends Context.Service<
           sessionFile,
           status: "open",
           bumpGeneration,
+          resetGroupCursor,
         });
         state.binding = updated;
         return updated;
@@ -676,6 +714,105 @@ export class WorkerManager extends Context.Service<
         };
       });
 
+      const enrichGroupMessageContext = Effect.fn(
+        "WorkerManager.enrichGroupMessageContext",
+      )(function* (
+        state: ChatState,
+        msg: InboundMessage,
+      ): Effect.fn.Return<InboundMessage> {
+        if (msg.chatType !== "group" || !config.groupContext.enabled) {
+          return msg;
+        }
+
+        let quoted: QuotedContext | null = msg.quoted;
+        if (msg.refMsgIdx !== null) {
+          const refOpt = yield* store.findGroupMessageByIdx(
+            msg.targetId,
+            msg.refMsgIdx,
+          );
+          if (Option.isSome(refOpt)) {
+            const ref = refOpt.value;
+            const storedAtts = parseStoredAttachments(ref.attachments_json);
+            const mergedAtts =
+              quoted !== null && quoted.attachments.length > 0
+                ? quoted.attachments
+                : storedAtts;
+            const mergedText =
+              quoted !== null && quoted.text.length > 0
+                ? quoted.text
+                : ref.content;
+            quoted = {
+              text: mergedText,
+              attachments: mergedAtts,
+              senderName: ref.sender_name,
+            };
+          }
+        }
+
+        const afterId = state.binding?.last_group_msg_id ?? 0;
+        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        const minCreatedAtMs = nowMs - config.groupContext.ttlSeconds * 1000;
+
+        const rows = yield* store.listGroupMessagesSince({
+          groupOpenId: msg.targetId,
+          afterId,
+          minCreatedAtMs,
+          excludeMsgId: msg.msgId,
+          includeBot: afterId === 0,
+          limit: config.groupContext.maxMessages,
+        });
+
+        // Record/look up the current triggering message's id so the cursor advances past it.
+        const currentRowId = yield* store.recordGroupMessage(
+          {
+            groupOpenId: msg.targetId,
+            msgId: msg.msgId,
+            msgIdx: msg.msgIdx,
+            senderId: msg.senderId,
+            senderName: msg.senderName ?? msg.senderId.slice(0, 8),
+            isBot: msg.isBot,
+            content: msg.content,
+            attachmentsJson:
+              msg.attachments.length > 0
+                ? JSON.stringify(msg.attachments)
+                : null,
+          },
+          config.groupContext.storeLimit,
+        );
+
+        let maxRowId = currentRowId;
+        for (const r of rows) {
+          if (r.id > maxRowId) {
+            maxRowId = r.id;
+          }
+        }
+
+        if (maxRowId > afterId) {
+          yield* store.updateBindingGroupCursor(state.chatKey, maxRowId);
+          if (state.binding !== null) {
+            state.binding = {
+              ...state.binding,
+              last_group_msg_id: maxRowId,
+            };
+          }
+        }
+
+        const recentMessages: ReadonlyArray<RecentContextMessage> =
+          rows.length > 0
+            ? rows.map((r) => ({
+                text: r.content,
+                attachments: parseStoredAttachments(r.attachments_json),
+                senderName: r.sender_name,
+              }))
+            : msg.recentMessages;
+
+        return {
+          ...msg,
+          quoted,
+          recentMessages,
+        };
+      });
+
       const startTurn = Effect.fn("WorkerManager.startTurn")(function* (
         state: ChatState,
         actorQueue: Queue.Queue<ActorMessage>,
@@ -697,11 +834,13 @@ export class WorkerManager extends Context.Service<
           yield* delivery.sendC2CTyping(state.targetId, replyToMsgId);
         }
 
-        // Download inbound attachments (authenticated QQ CDN) & assemble prompt + inline images.
-        const effectiveMsg: InboundMessage =
+        // Enrich group message with local sliding window & ref_msg_idx quote speaker,
+        // then download inbound attachments and assemble prompt + inline images.
+        const baseMsg: InboundMessage =
           turn.textOverride !== undefined
             ? { ...turn.msg, content: turn.textOverride }
             : turn.msg;
+        const effectiveMsg = yield* enrichGroupMessageContext(state, baseMsg);
         const prepared = yield* inboundMedia.prepareForPrompt(effectiveMsg);
 
         // Subscribe to events before sending prompt so early frames are never missed.
@@ -1179,6 +1318,7 @@ export class WorkerManager extends Context.Service<
               state,
               runtimeRes.success,
               true,
+              true,
             );
             yield* reply(
               state,
@@ -1255,6 +1395,7 @@ export class WorkerManager extends Context.Service<
             const binding = yield* syncBindingFromRuntime(
               state,
               runtimeRes.success,
+              true,
               true,
             );
             yield* reply(

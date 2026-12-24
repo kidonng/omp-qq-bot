@@ -18,13 +18,13 @@ Bridge service connecting [OMP](https://omp.sh) (`omp --mode rpc`) to the offici
 ## Directory Layout
 
 - `src/config.ts`: Environment-driven configuration (`AppConfig` via Effect `Config`; Bun auto-loads `.env`).
-- `src/db/client.ts`, `src/db/store.ts`: SQLite client (`@effect/sql-sqlite-bun`), migrations, and `BridgeStore` (`bindings`, `seen_messages`, `outbox`).
+- `src/db/client.ts`, `src/db/store.ts`: SQLite client (`@effect/sql-sqlite-bun`), migrations, and `BridgeStore` (`bindings`, `seen_messages`, `outbox`, `group_messages` sliding window with per-binding incremental cursor).
 - `src/qq/`:
-  - `schema.ts`: QQ Gateway / REST schemas, error code classification, `InboundMessage`, and `parseQQMsgElements` (quoted messages + recent group context).
+  - `schema.ts`: QQ Gateway / REST schemas, error code classification, `InboundMessage`, `parseMessageSceneExt` (`msg_idx`/`ref_msg_idx`), `normalizeGroupContentWithMentions`, and `parseQQMsgElements` (quoted messages + recent group context).
   - `auth.ts`: `QQAuth` single-flight `AccessToken` manager (refreshes 60s before expiry).
   - `rest.ts`: `QQRest` client (`/gateway`, C2C/Group text & RichMedia `msg_type=7`, C2C `input_notify`).
   - `upload.ts`: `QQUploader` local chunked upload to Tencent COS (`upload_prepare` → COS `PUT` → `upload_part_finish` → `/files`) and URL upload.
-  - `gateway.ts`: `QQGateway` WebSocket lifecycle (Intent `1 << 25`, Op 10/2/6/1/11/7/9, heartbeat ACK watchdog, reconnect backoff).
+  - `gateway.ts`: `QQGateway` WebSocket lifecycle (Intent `1 << 25`, `C2C_MESSAGE_CREATE`, `GROUP_AT_MESSAGE_CREATE`, `GROUP_MESSAGE_CREATE` with `mentions[].is_you` detection, Op 10/2/6/1/11/7/9, heartbeat ACK watchdog, reconnect backoff).
 - `src/media/`:
   - `inbound.ts`: `InboundMediaService` authenticated QQ CDN downloads, SSRF checks, `Bun.Image` off-thread resizing to stay within OMP's 1 MiB stdin frame limit, tiered inline budgets (current > quoted; recent group messages never auto-inlined), and retention cleanup.
 - `src/omp/`:

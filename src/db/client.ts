@@ -60,6 +60,32 @@ const migrations = SqliteMigrator.fromRecord({
     yield* sql`ALTER TABLE outbox ADD COLUMN media_kind TEXT`;
     yield* sql`ALTER TABLE outbox ADD COLUMN media_name TEXT`;
   }),
+  "0003_group_messages": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`ALTER TABLE bindings ADD COLUMN last_group_msg_id INTEGER NOT NULL DEFAULT 0`;
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS group_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        group_openid TEXT NOT NULL,
+        msg_id TEXT NOT NULL UNIQUE,
+        msg_idx TEXT,
+        sender_id TEXT NOT NULL,
+        sender_name TEXT NOT NULL,
+        is_bot INTEGER NOT NULL DEFAULT 0,
+        content TEXT NOT NULL,
+        attachments_json TEXT,
+        created_at INTEGER NOT NULL
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_group_messages_group_id
+      ON group_messages (group_openid, id DESC)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS idx_group_messages_idx
+      ON group_messages (group_openid, msg_idx)
+    `;
+  }),
 });
 
 export const makeSqliteLayer = (filename: string) => {
